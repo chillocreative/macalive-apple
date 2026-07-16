@@ -38,6 +38,14 @@ struct MenuBarView: View {
 
             if !coordinator.sessions.isEmpty {
                 Divider()
+                // "Recent", not "running": these come from transcript mtimes in
+                // ~/.claude/projects, which say nothing about whether a process
+                // is alive. Linking a session to a pid would need each process's
+                // cwd, which we don't read. Claiming liveness we can't prove is
+                // exactly the dishonesty this app exists to avoid.
+                Text("Recent sessions")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
                 ForEach(coordinator.sessions) { session in
                     Text(sessionLine(session))
                         .font(.caption)
