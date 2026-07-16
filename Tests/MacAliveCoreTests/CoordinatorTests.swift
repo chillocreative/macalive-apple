@@ -1,3 +1,4 @@
+import Dispatch
 import Foundation
 import Testing
 
@@ -7,6 +8,8 @@ private final class FakeScanner: ProcessScanning, @unchecked Sendable {
     private let lock = NSLock()
     private var _agents: [DetectedAgent] = []
     private var _scanCount = 0
+    private var _isGateArmed = false
+    private let gate = DispatchSemaphore(value: 0)
     private let continuation: AsyncStream<Int>.Continuation
     /// Yields the running scan count once per `scan()` call, so a test can
     /// await a specific number of real scans instead of guessing how long
@@ -25,12 +28,34 @@ private final class FakeScanner: ProcessScanning, @unchecked Sendable {
     }
     var scanCount: Int { lock.withLock { _scanCount } }
 
+    /// Arms a one-shot gate: the *next* `scan()` call still records itself
+    /// (increments `scanCount`, yields to `scans`) but then blocks until
+    /// `openGate()` is called before returning. This lets a test suspend a
+    /// scan that is genuinely in flight -- not merely "about to run" --
+    /// and control exactly when it completes. `scan()` is always invoked
+    /// from `tick()`'s `Task.detached`, never the main actor, so blocking
+    /// the calling thread here can never block the coordinator itself.
+    func armGate() {
+        lock.withLock { _isGateArmed = true }
+    }
+
+    /// Releases a scan blocked by the armed gate.
+    func openGate() {
+        gate.signal()
+    }
+
     func scan() -> [DetectedAgent] {
-        lock.withLock {
+        let shouldWait = lock.withLock { () -> Bool in
             _scanCount += 1
             continuation.yield(_scanCount)
-            return _agents
+            guard _isGateArmed else { return false }
+            _isGateArmed = false
+            return true
         }
+        if shouldWait {
+            gate.wait()
+        }
+        return lock.withLock { _agents }
     }
 }
 
@@ -39,18 +64,34 @@ private final class FakeAssertion: SleepAsserting {
     private(set) var holdCount = 0
     private(set) var releaseCount = 0
     private(set) var lastReason: String?
+    private let continuation: AsyncStream<Void>.Continuation
+    /// Fires once per actual hold/release transition (mirroring the guards
+    /// below, so re-holding an already-held assertion stays silent). Lets a
+    /// test await "the held state just changed" instead of polling
+    /// `isHeld` or sleeping and hoping. Both this fake and `Coordinator`
+    /// only ever touch it from the main actor, so no locking is needed here
+    /// beyond that.
+    let transitions: AsyncStream<Void>
+
+    init() {
+        var continuation: AsyncStream<Void>.Continuation!
+        transitions = AsyncStream { continuation = $0 }
+        self.continuation = continuation
+    }
 
     func hold(reason: String) {
         lastReason = reason
         guard !isHeld else { return }
         isHeld = true
         holdCount += 1
+        continuation.yield()
     }
 
     func release() {
         guard isHeld else { return }
         isHeld = false
         releaseCount += 1
+        continuation.yield()
     }
 }
 
@@ -198,11 +239,13 @@ struct CoordinatorTests {
         #expect(assertion.lastReason?.contains("MacAlive") == true)
     }
 
-    @Test("the polling loop keeps scanning until it is stopped")
+    @Test("the polling loop keeps scanning until it is stopped, and stop() outlasts an in-flight scan")
     func startPollsRepeatedly() async throws {
         let scanner = FakeScanner()
-        let coordinator = Coordinator(scanner: scanner, assertion: FakeAssertion())
+        let assertion = FakeAssertion()
+        let coordinator = Coordinator(scanner: scanner, assertion: assertion)
         var scans = scanner.scans.makeAsyncIterator()
+        var assertionTransitions = assertion.transitions.makeAsyncIterator()
 
         await coordinator.start(interval: .milliseconds(1))
 
@@ -213,28 +256,72 @@ struct CoordinatorTests {
         let firstThreeCounts = await [scans.next(), scans.next(), scans.next()]
         #expect(firstThreeCounts == [1, 2, 3])
 
-        // `stop()` awaits the in-flight loop iteration until it genuinely
-        // exits (see Coordinator.stop) before returning. That is what makes
-        // the check below safe from the flake this test used to have: a
-        // scan already in flight when stop() is called can legitimately
-        // complete afterward (Task.detached inside tick() isn't cancelled
-        // just because the polling loop is), but stop() doesn't return
-        // until that has already happened — so there is nothing left to
-        // race against once this line completes, and no further sleep is
-        // needed to "wait and see".
         await coordinator.stop()
         let countAtStop = scanner.scanCount
 
         // Prove scanning has genuinely ceased rather than reading scanCount
         // twice in a row with no intervening suspension (which trivially
-        // agrees with itself and can never fail). `stop()` only returns once
-        // the loop's own Task has actually exited, so a regression back to
-        // fire-and-forget cancellation would leave the loop polling at its
-        // 1ms interval — this wait is bounded and generous (200x the poll
-        // interval), so it can only false-negative on an implausibly starved
-        // runner, never flake on a passing implementation.
+        // agrees with itself and can never fail). Note this alone does NOT
+        // prove `await pollTask?.value` matters: `cancel()` alone already
+        // makes the loop exit almost immediately (`Task.sleep` throws on
+        // cancellation, `try?` swallows it, `while !Task.isCancelled` then
+        // exits), so this check passes with or without that await. It is
+        // still a real, useful property in its own right -- a regression to
+        // a loop that keeps running after stop() would show up here -- the
+        // race below is what actually exercises the await.
         try await Task.sleep(for: .milliseconds(200))
         #expect(scanner.scanCount == countAtStop)
+
+        // --- The part that actually exercises `await pollTask?.value` ---
+        //
+        // Arm the fake so its *next* scan call blocks partway through
+        // (after being recorded, before returning), and give it an agent to
+        // find -- reproducing the real hazard `Coordinator.stop()`'s own
+        // comment names: a scan already in flight inside tick()'s
+        // `Task.detached` when stop() is called, which is not cancelled
+        // just because the polling loop is.
+        scanner.agents = [agent(101)]
+        scanner.armGate()
+
+        // Restarting (rather than racing the gate against the free-running
+        // loop above) makes the very next scan call unambiguously the gated
+        // one -- nothing else calls scan() in between -- so there is no
+        // timing window to lose on a slow runner.
+        await coordinator.start(interval: .milliseconds(1))
+        _ = await scans.next()  // confirms the gated scan has started and is now blocked
+
+        // A correct stop() awaits the poll task, which is itself awaiting
+        // this blocked scan, so sequencing `await coordinator.stop()`
+        // before opening the gate would deadlock. Racing them via `async
+        // let` instead lets both proceed regardless of which the scheduler
+        // runs first: releasing the gate never depends on stop() having
+        // returned, and stop() never depends on having been called before
+        // the gate opens.
+        async let stopping: Void = coordinator.stop()
+        scanner.openGate()
+        await stopping
+
+        // The gated scan has now returned an agent to `tick()`, which must
+        // call `apply()` -- and since an agent is present, `apply()` must
+        // call `assertion.hold(reason:)` -- exactly once more, whether that
+        // already happened inside the awaited `stop()` above or is still
+        // catching up on the coordinator's main-actor queue. Waiting for
+        // this transition can therefore never hang, and it is what lets a
+        // buggy (await-less) `stop()` genuinely race ahead of that re-hold
+        // before the assertion below inspects the outcome.
+        _ = await assertionTransitions.next()
+
+        // With `await pollTask?.value` in place, `stop()` does not return
+        // until the in-flight tick() above has fully completed -- including
+        // its re-hold -- so `stop()`'s own `assertion.release()` (called
+        // right after that await) has the last word: held, then released.
+        // Delete that await and `stop()` releases (a no-op, since nothing
+        // was held yet) and returns immediately while the stale tick() is
+        // still suspended on the scan; tick() then resumes, finds an agent,
+        // and re-holds the assertion with the loop already gone and nothing
+        // left to ever release it again -- the assertion is stuck held
+        // forever, which is exactly the bug this guards against.
+        #expect(!assertion.isHeld)
     }
 
     @Test("two concurrent start() calls leave exactly one live poll loop, and stop() then genuinely halts it")
