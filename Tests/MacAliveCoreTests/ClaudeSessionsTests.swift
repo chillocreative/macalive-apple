@@ -87,6 +87,59 @@ struct ClaudeProjectPathResolverTests {
 
         #expect(resolved == "/Volumes/SSD/Projects/MacAlive")
     }
+
+    // A literal double dash in a folder name (e.g. "a--b") must not collapse
+    // during tokenization. `split(separator:)` with the default
+    // omittingEmptySubsequences: true would fold the two dashes into one
+    // token boundary and lose the fact that there were two of them, so the
+    // resolver would probe for "a-b" (a different, wrong directory) instead
+    // of "a--b".
+    @Test("preserves a literal double dash in a folder name")
+    func resolvesLiteralDoubleDashInFolderName() {
+        let source = FakeClaudeSessionFileSource(existingDirectories: [
+            "/Users",
+            "/Users/m4",
+            "/Users/m4/a--b",
+        ])
+
+        let resolved = ClaudeProjectPathResolver.resolve(
+            mangled: "-Users-m4-a--b", fileSystem: source)
+
+        #expect(resolved == "/Users/m4/a--b")
+    }
+
+    // A trailing dash in a folder name is the same information-loss hazard
+    // at the end of a token instead of the middle: omitting empty
+    // subsequences would silently drop it.
+    @Test("preserves a trailing dash in a folder name")
+    func resolvesTrailingDashInFolderName() {
+        let source = FakeClaudeSessionFileSource(existingDirectories: [
+            "/Users",
+            "/Users/m4",
+            "/Users/m4/foo-",
+        ])
+
+        let resolved = ClaudeProjectPathResolver.resolve(
+            mangled: "-Users-m4-foo-", fileSystem: source)
+
+        #expect(resolved == "/Users/m4/foo-")
+    }
+
+    // Nothing on disk matches at all, and the tail contains consecutive
+    // dashes. The fallback still must not silently collapse the double dash
+    // the way `omittingEmptySubsequences: true` would: joining the
+    // preserved empty token back in reproduces the doubled separator
+    // ("a//b") rather than folding it to a single one ("a/b"), which would
+    // be indistinguishable from a differently-named directory.
+    @Test("falls back gracefully for a name with consecutive dashes when nothing on disk matches")
+    func fallsBackWithConsecutiveDashes() {
+        let source = FakeClaudeSessionFileSource(existingDirectories: [])
+
+        let resolved = ClaudeProjectPathResolver.resolve(
+            mangled: "-Users-m4-a--b", fileSystem: source)
+
+        #expect(resolved == "/Users/m4/a//b")
+    }
 }
 
 @Suite("ClaudeSession display path")

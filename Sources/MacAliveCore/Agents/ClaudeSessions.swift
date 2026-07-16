@@ -10,11 +10,16 @@ public protocol ClaudeSessionFileSource: Sendable {
     func directoryExists(atPath path: String) -> Bool
 
     /// Immediate subdirectory names of `path` — one per Claude Code project,
-    /// each still in mangled form. Empty if `path` doesn't exist.
+    /// each still in mangled form. Empty if `path` doesn't exist, and
+    /// equally empty if it exists but can't be read (e.g. permission
+    /// denied) — the live implementation swallows both cases silently via
+    /// `try?`.
     func subdirectories(ofPath path: String) -> [String]
 
     /// Every `.jsonl` file directly inside `path`, one per session. Empty if
-    /// `path` doesn't exist.
+    /// `path` doesn't exist, and equally empty if it exists but can't be
+    /// read (e.g. permission denied) — the live implementation swallows
+    /// both cases silently via `try?`.
     func sessionFiles(inPath path: String) -> [ClaudeSessionFile]
 }
 
@@ -74,10 +79,26 @@ public enum ClaudeProjectPathResolver {
         // Every mangled name observed on this machine starts with a dash
         // standing in for the leading "/" of an absolute path.
         let withoutLeadingDash = mangled.hasPrefix("-") ? mangled.dropFirst() : Substring(mangled)
-        var remaining = withoutLeadingDash.split(separator: "-").map(String.init)
+        // omittingEmptySubsequences must be false: a literal double dash or
+        // a trailing dash in a real folder name produces an empty token
+        // between/after the delimiters. Dropping those empty tokens (the
+        // default) would fold "a--b" and "a-b" into the same token list,
+        // making them indistinguishable — exactly the information loss this
+        // resolver exists to avoid. Keeping the empty tokens lets
+        // `joined(separator: "-")` below reconstruct the original dash
+        // count for both the existence check and the fallback.
+        var remaining = withoutLeadingDash.split(separator: "-", omittingEmptySubsequences: false)
+            .map(String.init)
         var resolved = ""
 
         while !remaining.isEmpty {
+            // Worst case this is O(n^2) filesystem calls (n tokens, and for
+            // each of the up-to-n remaining positions we probe up to n
+            // candidate lengths). That's fine in practice: n is the number
+            // of dash-separated components in a real filesystem path, which
+            // stays small (tens, not thousands) for anything a developer
+            // would `cd` into, so the absolute call count never gets large
+            // enough to matter.
             guard
                 let matchLength = stride(from: remaining.count, through: 1, by: -1)
                     .first(where: { length in
