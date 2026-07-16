@@ -55,7 +55,11 @@ private final class FakeAssertion: SleepAsserting {
 }
 
 private func agent(_ pid: pid_t, _ name: String = "Claude Code") -> DetectedAgent {
-    DetectedAgent(pid: pid, ruleID: "claude", name: name, command: "claude")
+    // "claude-code" is a real built-in rule id (AgentRegistry.builtIn), unlike
+    // the bare "claude" this used to use — keeps the fixture honest against
+    // production data instead of a string that merely happens to satisfy
+    // `hasPrefix("claude")`.
+    DetectedAgent(pid: pid, ruleID: "claude-code", name: name, command: "claude")
 }
 
 /// Drives `PowerSourceMonitoring` without IOKit, mirroring the fake of the
@@ -221,8 +225,69 @@ struct CoordinatorTests {
         await coordinator.stop()
         let countAtStop = scanner.scanCount
 
-        #expect(countAtStop >= 3)
+        // Prove scanning has genuinely ceased rather than reading scanCount
+        // twice in a row with no intervening suspension (which trivially
+        // agrees with itself and can never fail). `stop()` only returns once
+        // the loop's own Task has actually exited, so a regression back to
+        // fire-and-forget cancellation would leave the loop polling at its
+        // 1ms interval — this wait is bounded and generous (200x the poll
+        // interval), so it can only false-negative on an implausibly starved
+        // runner, never flake on a passing implementation.
+        try await Task.sleep(for: .milliseconds(200))
         #expect(scanner.scanCount == countAtStop)
+    }
+
+    @Test("two concurrent start() calls leave exactly one live poll loop, and stop() then genuinely halts it")
+    func concurrentStartsDoNotOrphanAPollLoop() async throws {
+        let scanner = FakeScanner()
+        let coordinator = Coordinator(scanner: scanner, assertion: FakeAssertion())
+        var scans = scanner.scans.makeAsyncIterator()
+
+        // Get a real loop running first, so the two concurrent start() calls
+        // below race against an actual in-flight task inside start()'s
+        // internal stop-the-previous-loop step — the precondition for the
+        // orphaning bug this test guards against (a start() racing against
+        // an already-nil pollTask has nothing real to suspend on).
+        await coordinator.start(interval: .milliseconds(1))
+        _ = await scans.next()
+
+        async let first: Void = coordinator.start(interval: .milliseconds(1))
+        async let second: Void = coordinator.start(interval: .milliseconds(1))
+        _ = await (first, second)
+
+        // Drain a few more scans so whichever loop survived is confirmed
+        // running (and to give an orphaned second loop, if the bug is
+        // present, a chance to be scanning independently too).
+        _ = await [scans.next(), scans.next()]
+
+        await coordinator.stop()
+        let countAtStop = scanner.scanCount
+
+        // stop() only ever cancels-and-awaits the single Task referenced by
+        // `pollTask`. If start() orphaned a second loop, that loop is still
+        // polling at its own 1ms interval regardless of this stop() call, so
+        // scanCount would keep climbing during this bounded wait.
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(scanner.scanCount == countAtStop)
+    }
+
+    @Test("stop() clears published agents and sessions so a stale menu doesn't linger")
+    func stopClearsAgentsAndSessions() async {
+        let scanner = FakeScanner()
+        let sessionScanner = makeSessionScanner(
+            mangled: "-project",
+            files: [ClaudeSessionFile(id: "session-a", modified: Date())])
+        let coordinator = Coordinator(
+            scanner: scanner, assertion: FakeAssertion(), sessionScanner: sessionScanner)
+        scanner.agents = [agent(101)]
+        await coordinator.tick()
+        #expect(!coordinator.agents.isEmpty)
+        #expect(!coordinator.sessions.isEmpty)
+
+        await coordinator.stop()
+
+        #expect(coordinator.agents.isEmpty)
+        #expect(coordinator.sessions.isEmpty)
     }
 
     @Test("stopping releases any assertion still held")

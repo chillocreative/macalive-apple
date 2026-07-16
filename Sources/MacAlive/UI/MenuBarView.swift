@@ -9,7 +9,7 @@ struct MenuBarView: View {
     /// transcript to read, so unlike Claude they can only be shown by name —
     /// there is no richer fact available for them.
     private var nonClaudeAgents: [DetectedAgent] {
-        coordinator.agents.filter { !$0.ruleID.hasPrefix("claude") }
+        coordinator.agents.filter { !$0.isClaudeCodeFamily }
     }
 
     var body: some View {

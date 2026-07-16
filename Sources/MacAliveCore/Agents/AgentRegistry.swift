@@ -56,6 +56,21 @@ public struct DetectedAgent: Equatable, Sendable, Identifiable {
         self.name = name
         self.command = command
     }
+
+    /// True for the Claude Code family of built-in rules (`claude-code`,
+    /// `claude-code-node`, and any future `claude-code-*` variant) — the only
+    /// agents with a `~/.claude/projects` transcript to read, so the menu
+    /// shows them via that richer session data instead of by bare name.
+    ///
+    /// Anchored on the `claude-code` id itself, not a loose `"claude"`
+    /// substring: a bare `hasPrefix("claude")` would also (mis)match some
+    /// unrelated future rule id that merely starts with those letters, and
+    /// conversely gives no real guarantee a future `claude-code-*` variant
+    /// stays covered — this makes that guarantee explicit and enforced in
+    /// one place.
+    public var isClaudeCodeFamily: Bool {
+        ruleID == "claude-code" || ruleID.hasPrefix("claude-code-")
+    }
 }
 
 public struct AgentRegistry: Sendable {

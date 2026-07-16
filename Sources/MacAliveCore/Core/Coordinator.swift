@@ -62,17 +62,36 @@ public final class Coordinator: ObservableObject {
     }
 
     public func start(interval: Duration = .seconds(5)) async {
-        await stop()
+        // Read-and-replace `pollTask` with no `await` in between, so the
+        // whole read/cancel/assign sequence runs as one atomic chunk on the
+        // MainActor: nothing else actor-isolated (including another
+        // concurrent start()/stop() call) can observe `pollTask` mid-swap.
+        // Whichever call's synchronous prefix runs last "wins" and its Task
+        // becomes the one true `pollTask`; every call is individually
+        // responsible for cancelling-and-awaiting the task it personally
+        // displaced, so no task can ever be created and then silently
+        // overwritten before it takes effect — which is what let a
+        // concurrent start() orphan a poll loop forever.
+        let previous = pollTask
+        previous?.cancel()
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
                 await self?.tick()
                 try? await Task.sleep(for: interval)
             }
         }
+        await previous?.value
     }
 
     public func stop() async {
-        pollTask?.cancel()
+        // Same read-and-clear-with-no-intervening-await pattern as start():
+        // grab whatever `pollTask` currently is and clear it synchronously
+        // before awaiting anything, so overlapping stop() (or stop()-vs-
+        // start()) calls each own a distinct snapshot instead of racing on
+        // the shared field.
+        let task = pollTask
+        pollTask = nil
+        task?.cancel()
         // Await the loop's own exit rather than only cancelling: a scan
         // already in flight when this is called (the `Task.detached` work
         // inside `tick()` isn't itself cancelled just because the polling
@@ -80,10 +99,17 @@ public final class Coordinator: ObservableObject {
         // the release/reset below. Awaiting makes stop() genuinely
         // deterministic — once it returns, the loop has actually exited and
         // can never scan again, not merely "probably won't".
-        await pollTask?.value
-        pollTask = nil
+        //
+        // Hazard for phase 4: this would deadlock if stop() were ever called
+        // from within tick() (or anything tick() awaits) — a task cannot
+        // await its own completion. Not reachable today; keep it that way.
+        await task?.value
         assertion.release()
         decision = .idle
+        // Otherwise the menu would keep listing agents/sessions from the
+        // last poll even though nothing is being scanned anymore.
+        agents = []
+        sessions = []
     }
 
     public func tick() async {

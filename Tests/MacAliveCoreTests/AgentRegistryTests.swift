@@ -117,6 +117,34 @@ struct AgentRegistryBuiltInTests {
     }
 }
 
+@Suite("DetectedAgent Claude family classification")
+struct DetectedAgentClaudeFamilyTests {
+    private func agent(ruleID: String) -> DetectedAgent {
+        DetectedAgent(pid: 1, ruleID: ruleID, name: "n", command: "c")
+    }
+
+    @Test("both built-in Claude Code rule ids are recognized")
+    func recognizesBuiltInClaudeCodeIDs() {
+        #expect(agent(ruleID: "claude-code").isClaudeCodeFamily)
+        #expect(agent(ruleID: "claude-code-node").isClaudeCodeFamily)
+    }
+
+    @Test("a future claude-code-* variant is recognized without code changes")
+    func recognizesFutureClaudeCodeVariant() {
+        #expect(agent(ruleID: "claude-code-python").isClaudeCodeFamily)
+    }
+
+    @Test("an unrelated rule id that merely starts with \"claude\" is not misclassified")
+    func doesNotMatchOnBareClaudePrefix() {
+        #expect(!agent(ruleID: "claude-imitator").isClaudeCodeFamily)
+    }
+
+    @Test("other agents are not classified as Claude Code")
+    func doesNotMatchUnrelatedAgents() {
+        #expect(!agent(ruleID: "codex").isClaudeCodeFamily)
+    }
+}
+
 @Suite("AgentRegistry user overrides")
 struct AgentRegistryDecodingTests {
     @Test("rules decode from user JSON and default to enabled")
