@@ -15,7 +15,7 @@ struct MacAliveApp: App {
             // .window style the contents are built lazily on first click, so
             // starting there left the app doing nothing until the user opened it.
             Image(systemName: coordinator.decision.symbolName)
-                .task { coordinator.start() }
+                .task { await coordinator.start() }
         }
         .menuBarExtraStyle(.window)
     }

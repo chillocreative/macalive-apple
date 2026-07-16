@@ -1,8 +1,16 @@
+import Foundation
 import MacAliveCore
 import SwiftUI
 
 struct MenuBarView: View {
     @ObservedObject var coordinator: Coordinator
+
+    /// Non-Claude agents (aider, codex, …) have no `.claude/projects`
+    /// transcript to read, so unlike Claude they can only be shown by name —
+    /// there is no richer fact available for them.
+    private var nonClaudeAgents: [DetectedAgent] {
+        coordinator.agents.filter { !$0.ruleID.hasPrefix("claude") }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -14,18 +22,34 @@ struct MenuBarView: View {
             Label(coordinator.decision.statusText, systemImage: coordinator.decision.symbolName)
                 .font(.subheadline)
                 .foregroundStyle(coordinator.decision == .idle ? .secondary : .primary)
+                // The status text can run to "Awake — idle sleep blocked (lid
+                // must stay open)"; without this it silently truncates inside
+                // the fixed-width frame below instead of wrapping.
+                .fixedSize(horizontal: false, vertical: true)
 
-            if !coordinator.agents.isEmpty {
+            // On battery, every IOPM assertion fails immediately
+            // (kAssertionTypeNotValidOnBatt) — only `pmset disablesleep`
+            // (phase 4) can hold the machine awake in that state. The user
+            // needs to see which power state they're in now to make sense of
+            // whether the status line above can actually be trusted.
+            Text(coordinator.powerSource.statusText)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            if !coordinator.sessions.isEmpty {
                 Divider()
-                ForEach(coordinator.agents) { agent in
-                    HStack {
-                        Text(agent.name)
-                        Spacer()
-                        Text("pid \(agent.pid)")
-                            .foregroundStyle(.secondary)
-                            .monospacedDigit()
-                    }
-                    .font(.caption)
+                ForEach(coordinator.sessions) { session in
+                    Text(sessionLine(session))
+                        .font(.caption)
+                        .lineLimit(1)
+                }
+            }
+
+            if !nonClaudeAgents.isEmpty {
+                Divider()
+                ForEach(nonClaudeAgents) { agent in
+                    Text(agent.name)
+                        .font(.caption)
                 }
             }
 
@@ -37,8 +61,23 @@ struct MenuBarView: View {
             .keyboardShortcut("q")
         }
         .padding(12)
-        .frame(width: 260, alignment: .leading)
+        .frame(width: 300, alignment: .leading)
     }
+
+    private func sessionLine(_ session: ClaudeSession) -> String {
+        let relativeTime = Self.relativeTimeFormatter.localizedString(
+            for: session.lastActive, relativeTo: Date())
+        return "\(session.displayPath(home: NSHomeDirectory())) — active \(relativeTime)"
+    }
+
+    // A Foundation formatter, not hand-rolled arithmetic: it already knows
+    // how to phrase "2 minutes ago" vs "yesterday" vs "3 days ago" correctly
+    // across locales.
+    private static let relativeTimeFormatter: RelativeDateTimeFormatter = {
+        let formatter = RelativeDateTimeFormatter()
+        formatter.unitsStyle = .full
+        return formatter
+    }()
 }
 
 extension SleepDecision {
@@ -52,6 +91,19 @@ extension SleepDecision {
             "Awake — idle sleep blocked, lid close overridden"
         case .needsSudoers:
             "Awake — idle sleep blocked; lid protection needs setup"
+        }
+    }
+}
+
+extension PowerSource {
+    var statusText: String {
+        switch self {
+        case .ac:
+            "On AC power"
+        case .battery:
+            "On battery power"
+        case .unknown:
+            "Power source unknown"
         }
     }
 }

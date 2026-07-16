@@ -15,6 +15,8 @@ public protocol SleepAsserting: AnyObject {
 public final class Coordinator: ObservableObject {
     @Published public private(set) var decision: SleepDecision = .idle
     @Published public private(set) var agents: [DetectedAgent] = []
+    @Published public private(set) var powerSource: PowerSource
+    @Published public private(set) var sessions: [ClaudeSession] = []
     @Published public var lidProtectionOn: Bool = false
 
     /// Wired up in phase 4, when SudoersInstaller lands.
@@ -22,15 +24,45 @@ public final class Coordinator: ObservableObject {
 
     private let scanner: any ProcessScanning
     private let assertion: any SleepAsserting
+    private let powerMonitor: any PowerSourceMonitoring
+    private let sessionScanner: ClaudeSessionScanner
     private var pollTask: Task<Void, Never>?
 
-    public init(scanner: any ProcessScanning, assertion: any SleepAsserting) {
+    /// Sessions whose transcript hasn't been touched within this window are
+    /// hidden from the menu. `~/.claude/projects` accumulates every session
+    /// ever run, including ones from days ago, so publishing all of them
+    /// unfiltered would be misleading. The poll runs every 5s and a session
+    /// mid-turn writes to its transcript continuously, but a session sitting
+    /// idle at a prompt — the user reading a long response, or stepping away
+    /// for a few minutes — does not write at all, so too tight a window
+    /// would make a genuinely live session flicker out of the menu. 30
+    /// minutes comfortably outlasts ordinary think/read gaps while still
+    /// excluding sessions from hours or days ago.
+    static let sessionRecencyWindow: TimeInterval = 30 * 60
+
+    public init(
+        scanner: any ProcessScanning,
+        assertion: any SleepAsserting,
+        powerMonitor: any PowerSourceMonitoring = LivePowerSourceMonitor(),
+        sessionScanner: ClaudeSessionScanner = ClaudeSessionScanner()
+    ) {
         self.scanner = scanner
         self.assertion = assertion
+        self.powerMonitor = powerMonitor
+        self.sessionScanner = sessionScanner
+        self.powerSource = powerMonitor.current
+
+        // The OS (or the fake, in tests) pushes changes; this is not polled,
+        // matching PowerSourceMonitoring's own doc comment on why it's
+        // event-driven. `self` is fully initialized by this point, so the
+        // weak capture below is safe.
+        self.powerMonitor.onChange { [weak self] newSource in
+            self?.powerSource = newSource
+        }
     }
 
-    public func start(interval: Duration = .seconds(5)) {
-        stop()
+    public func start(interval: Duration = .seconds(5)) async {
+        await stop()
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
                 await self?.tick()
@@ -39,33 +71,51 @@ public final class Coordinator: ObservableObject {
         }
     }
 
-    public func stop() {
+    public func stop() async {
         pollTask?.cancel()
+        // Await the loop's own exit rather than only cancelling: a scan
+        // already in flight when this is called (the `Task.detached` work
+        // inside `tick()` isn't itself cancelled just because the polling
+        // loop is) still runs to completion and could otherwise race with
+        // the release/reset below. Awaiting makes stop() genuinely
+        // deterministic — once it returns, the loop has actually exited and
+        // can never scan again, not merely "probably won't".
+        await pollTask?.value
         pollTask = nil
         assertion.release()
         decision = .idle
     }
 
     public func tick() async {
-        // Scanning walks every pid and sysctls the candidates; keep it off the
-        // main actor so the menu stays responsive.
+        // Scanning walks every pid and sysctls the candidates; listing
+        // sessions reads ~/.claude/projects. Both are filesystem/kernel I/O,
+        // so both run off the main actor to keep the menu responsive.
         let scanner = self.scanner
-        let found = await Task.detached(priority: .utility) { scanner.scan() }.value
-        apply(found)
+        let sessionScanner = self.sessionScanner
+        async let scannedAgents = Task.detached(priority: .utility) { scanner.scan() }.value
+        async let scannedSessions = Task.detached(priority: .utility) { sessionScanner.scan() }
+            .value
+        apply(agents: await scannedAgents, sessions: await scannedSessions)
     }
 
-    private func apply(_ found: [DetectedAgent]) {
-        agents = found
+    private func apply(agents: [DetectedAgent], sessions: [ClaudeSession]) {
+        self.agents = agents
+        self.sessions = Self.recentSessions(sessions)
         decision = SleepPolicy.decide(
-            agentsRunning: !found.isEmpty,
+            agentsRunning: !agents.isEmpty,
             lidProtectionOn: lidProtectionOn,
             sudoersInstalled: sudoersInstalled)
 
         if decision.holdsAssertion {
-            assertion.hold(reason: Self.assertionReason(for: found))
+            assertion.hold(reason: Self.assertionReason(for: agents))
         } else {
             assertion.release()
         }
+    }
+
+    private static func recentSessions(_ sessions: [ClaudeSession]) -> [ClaudeSession] {
+        let cutoff = Date().addingTimeInterval(-sessionRecencyWindow)
+        return sessions.filter { $0.lastActive >= cutoff }
     }
 
     /// Shows up verbatim in `pmset -g assertions`, so it names both the app and

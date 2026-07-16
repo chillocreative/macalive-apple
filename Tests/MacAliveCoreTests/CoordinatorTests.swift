@@ -7,6 +7,17 @@ private final class FakeScanner: ProcessScanning, @unchecked Sendable {
     private let lock = NSLock()
     private var _agents: [DetectedAgent] = []
     private var _scanCount = 0
+    private let continuation: AsyncStream<Int>.Continuation
+    /// Yields the running scan count once per `scan()` call, so a test can
+    /// await a specific number of real scans instead of guessing how long
+    /// that takes on whatever machine happens to be running it.
+    let scans: AsyncStream<Int>
+
+    init() {
+        var continuation: AsyncStream<Int>.Continuation!
+        scans = AsyncStream { continuation = $0 }
+        self.continuation = continuation
+    }
 
     var agents: [DetectedAgent] {
         get { lock.withLock { _agents } }
@@ -17,6 +28,7 @@ private final class FakeScanner: ProcessScanning, @unchecked Sendable {
     func scan() -> [DetectedAgent] {
         lock.withLock {
             _scanCount += 1
+            continuation.yield(_scanCount)
             return _agents
         }
     }
@@ -44,6 +56,60 @@ private final class FakeAssertion: SleepAsserting {
 
 private func agent(_ pid: pid_t, _ name: String = "Claude Code") -> DetectedAgent {
     DetectedAgent(pid: pid, ruleID: "claude", name: name, command: "claude")
+}
+
+/// Drives `PowerSourceMonitoring` without IOKit, mirroring the fake of the
+/// same shape in PowerSourceTests.swift — duplicated rather than shared
+/// because it's `private` there and this project's convention is a small
+/// fake per test file (see `FakeScanner`/`FakeAssertion` above).
+private final class FakePowerSourceMonitor: PowerSourceMonitoring {
+    private(set) var current: PowerSource
+    private var handler: ((PowerSource) -> Void)?
+
+    init(current: PowerSource) { self.current = current }
+
+    func onChange(_ handler: @escaping (PowerSource) -> Void) {
+        self.handler = handler
+    }
+
+    func simulateChange(to newValue: PowerSource) {
+        current = newValue
+        handler?(newValue)
+    }
+}
+
+/// Drives `ClaudeSessionScanner` through its real filesystem-source protocol,
+/// mirroring `FakeClaudeSessionFileSource` in ClaudeSessionsTests.swift.
+/// `ClaudeSessionScanner` is a concrete struct (not injected behind its own
+/// protocol), so tests configure it by handing it this fake source directly.
+/// `directoryExists` always answers false: paired with the single-token
+/// mangled names `makeSessionScanner` below builds, that just makes
+/// `ClaudeProjectPathResolver` take its no-disk-evidence fallback, which for
+/// a single token is identical to the resolved case ("/<name>" either way) —
+/// sidestepping the resolver's own dash-disambiguation behavior entirely
+/// since these tests care about session recency, not path reconstruction.
+private struct FakeSessionFileSource: ClaudeSessionFileSource {
+    var subdirectoriesByPath: [String: [String]] = [:]
+    var sessionFilesByPath: [String: [ClaudeSessionFile]] = [:]
+
+    func directoryExists(atPath path: String) -> Bool { false }
+
+    func subdirectories(ofPath path: String) -> [String] {
+        subdirectoriesByPath[path] ?? []
+    }
+
+    func sessionFiles(inPath path: String) -> [ClaudeSessionFile] {
+        sessionFilesByPath[path] ?? []
+    }
+}
+
+private func makeSessionScanner(
+    root: String = "/home/.claude/projects", mangled: String, files: [ClaudeSessionFile]
+) -> ClaudeSessionScanner {
+    let source = FakeSessionFileSource(
+        subdirectoriesByPath: [root: [mangled]],
+        sessionFilesByPath: ["\(root)/\(mangled)": files])
+    return ClaudeSessionScanner(source: source, projectsRoot: root)
 }
 
 @MainActor
@@ -132,14 +198,30 @@ struct CoordinatorTests {
     func startPollsRepeatedly() async throws {
         let scanner = FakeScanner()
         let coordinator = Coordinator(scanner: scanner, assertion: FakeAssertion())
+        var scans = scanner.scans.makeAsyncIterator()
 
-        coordinator.start(interval: .milliseconds(10))
-        try await Task.sleep(for: .milliseconds(120))
-        coordinator.stop()
+        await coordinator.start(interval: .milliseconds(1))
+
+        // Proves the loop scans repeatedly on its own, driven by the fake's
+        // own event stream rather than a fixed sleep: this suspends only
+        // until the real signal arrives, so it can neither flake on a slow
+        // CI runner nor race ahead of a fast one.
+        let firstThreeCounts = await [scans.next(), scans.next(), scans.next()]
+        #expect(firstThreeCounts == [1, 2, 3])
+
+        // `stop()` awaits the in-flight loop iteration until it genuinely
+        // exits (see Coordinator.stop) before returning. That is what makes
+        // the check below safe from the flake this test used to have: a
+        // scan already in flight when stop() is called can legitimately
+        // complete afterward (Task.detached inside tick() isn't cancelled
+        // just because the polling loop is), but stop() doesn't return
+        // until that has already happened — so there is nothing left to
+        // race against once this line completes, and no further sleep is
+        // needed to "wait and see".
+        await coordinator.stop()
         let countAtStop = scanner.scanCount
-        try await Task.sleep(for: .milliseconds(60))
 
-        #expect(countAtStop > 1)
+        #expect(countAtStop >= 3)
         #expect(scanner.scanCount == countAtStop)
     }
 
@@ -151,8 +233,60 @@ struct CoordinatorTests {
         scanner.agents = [agent(101)]
         await coordinator.tick()
 
-        coordinator.stop()
+        await coordinator.stop()
 
         #expect(!assertion.isHeld)
+    }
+
+    @Test("publishes the power source from its injected monitor")
+    func publishesPowerSourceFromMonitor() async {
+        let monitor = FakePowerSourceMonitor(current: .battery)
+        let coordinator = Coordinator(
+            scanner: FakeScanner(), assertion: FakeAssertion(), powerMonitor: monitor)
+
+        #expect(coordinator.powerSource == .battery)
+    }
+
+    @Test("updates the published power source when the monitor reports a change")
+    func updatesPowerSourceOnMonitorChange() async {
+        let monitor = FakePowerSourceMonitor(current: .ac)
+        let coordinator = Coordinator(
+            scanner: FakeScanner(), assertion: FakeAssertion(), powerMonitor: monitor)
+
+        monitor.simulateChange(to: .battery)
+
+        #expect(coordinator.powerSource == .battery)
+    }
+
+    @Test("publishes sessions from its injected scanner")
+    func publishesSessionsFromScanner() async {
+        let now = Date()
+        let sessionScanner = makeSessionScanner(
+            mangled: "-project",
+            files: [ClaudeSessionFile(id: "session-a", modified: now)])
+        let coordinator = Coordinator(
+            scanner: FakeScanner(), assertion: FakeAssertion(), sessionScanner: sessionScanner)
+
+        await coordinator.tick()
+
+        #expect(coordinator.sessions.map(\.id) == ["session-a"])
+    }
+
+    @Test("keeps sessions inside the recency window and filters out sessions outside it")
+    func filtersSessionsByRecency() async {
+        let recent = Date()
+        let stale = Date(timeIntervalSinceNow: -60 * 60 * 24)  // a day ago
+        let sessionScanner = makeSessionScanner(
+            mangled: "-project",
+            files: [
+                ClaudeSessionFile(id: "recent-session", modified: recent),
+                ClaudeSessionFile(id: "stale-session", modified: stale),
+            ])
+        let coordinator = Coordinator(
+            scanner: FakeScanner(), assertion: FakeAssertion(), sessionScanner: sessionScanner)
+
+        await coordinator.tick()
+
+        #expect(coordinator.sessions.map(\.id) == ["recent-session"])
     }
 }
