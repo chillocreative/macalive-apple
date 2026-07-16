@@ -27,6 +27,13 @@ public enum PowerSource: Sendable, Equatable {
 }
 
 /// Lets `Coordinator` be tested without IOKit.
+///
+/// `@MainActor`: `LivePowerSourceMonitor`'s IOKit callback always lands on the
+/// main thread (see its doc comment), and `Coordinator`, the only consumer,
+/// is itself `@MainActor`. Isolating the protocol to match is what lets the
+/// compiler actually prove there is no data race here, instead of merely
+/// failing to see one.
+@MainActor
 public protocol PowerSourceMonitoring: AnyObject {
     var current: PowerSource { get }
     /// Replaces any previously registered handler. Called with the new source
@@ -40,6 +47,18 @@ public protocol PowerSourceMonitoring: AnyObject {
 ///
 /// Deliberately event-driven, not polled: the OS already tells us on every
 /// power source change, and polling would just add latency and CPU for no gain.
+///
+/// `current` and `handler` are mutated from the IOKit callback, which is a
+/// bare C function pointer reaching `self` through `Unmanaged` rather than a
+/// normal closure capture — Swift's strict-concurrency checker cannot trace
+/// that path, so it would stay silent even if this class were racy. It is
+/// not: the run loop source is added to `CFRunLoopGetMain()` below, so IOKit
+/// only ever invokes the callback while that run loop is spinning on the main
+/// thread. Marking the class `@MainActor` makes that real-world guarantee
+/// explicit and machine-checked instead of merely documented, and rules out
+/// `@unchecked Sendable`/`nonisolated(unsafe)`, which would just re-hide the
+/// same assumption from the checker.
+@MainActor
 public final class LivePowerSourceMonitor: PowerSourceMonitoring {
     public private(set) var current: PowerSource
     private var handler: ((PowerSource) -> Void)?
@@ -55,18 +74,35 @@ public final class LivePowerSourceMonitor: PowerSourceMonitoring {
             let source = IOPSNotificationCreateRunLoopSource(
                 { context in
                     guard let context else { return }
-                    Unmanaged<LivePowerSourceMonitor>.fromOpaque(context)
-                        .takeUnretainedValue()
-                        .handleNotification()
+                    // `assumeIsolated` is safe, not a checker workaround: this
+                    // callback fires only when the main run loop services it
+                    // (see `CFRunLoopAddSource` below), which means we are
+                    // already executing on the main thread here. That lets us
+                    // re-enter `@MainActor` synchronously instead of hopping
+                    // through an async `Task`, which would let notifications
+                    // reorder or coalesce.
+                    MainActor.assumeIsolated {
+                        Unmanaged<LivePowerSourceMonitor>.fromOpaque(context)
+                            .takeUnretainedValue()
+                            .handleNotification()
+                    }
                 }, context
             )?.takeRetainedValue()
         else { return }
+        // If run loop source creation fails, `runLoopSource` stays nil and no
+        // source is ever added: this monitor's `current` is still readable
+        // once (the value already computed above), but it will never update
+        // and `onChange` handlers will never fire. That silent degradation is
+        // tolerable because `IOPSNotificationCreateRunLoopSource` failing is
+        // an extreme, undocumented-cause condition; there is no recovery
+        // available to a reporting-only type like this one, and callers that
+        // care can still notice via `current` never changing.
 
         runLoopSource = source
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
     }
 
-    deinit {
+    isolated deinit {
         if let runLoopSource {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), runLoopSource, .commonModes)
         }

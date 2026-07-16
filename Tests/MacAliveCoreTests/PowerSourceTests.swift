@@ -46,6 +46,7 @@ struct PowerSourceTests {
     }
 
     @Test("notifies the registered observer when the source changes")
+    @MainActor
     func notifiesObserverOnChange() {
         let monitor = FakePowerSourceMonitor(current: .ac)
         var observed: [PowerSource] = []
@@ -58,6 +59,7 @@ struct PowerSourceTests {
     }
 
     @Test("an observer registered after construction still sees the current value on read")
+    @MainActor
     func currentReflectsLatestChange() {
         let monitor = FakePowerSourceMonitor(current: .battery)
 
