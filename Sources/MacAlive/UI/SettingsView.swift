@@ -60,6 +60,11 @@ struct SettingsView: View {
                 .disabled(!viewModel.sudoersInstalled || !viewModel.canUninstall)
             }
 
+            if let result = viewModel.lastInstallResult {
+                Text(installResultText(result))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
             if let outcome = viewModel.lastUninstallOutcome {
                 Text(uninstallOutcomeText(outcome))
                     .font(.caption)
@@ -78,6 +83,21 @@ struct SettingsView: View {
             return "Uninstall failed. Try again."
         case .refusedOverrideActive:
             return viewModel.uninstallRefusalReason ?? "Uninstall is currently disabled."
+        }
+    }
+
+    // A cancelled install auth prompt is a normal outcome, same principle as
+    // uninstall's own -- reported plainly, not as an error.
+    private func installResultText(_ result: SudoersOperationResult) -> String {
+        switch result {
+        case .succeeded:
+            return "Sudoers rule installed."
+        case .cancelled:
+            return "Install cancelled."
+        case .failed:
+            return "Install failed. Try again."
+        case .unsafeUsername:
+            return "Install refused: your username can't be safely used in a sudoers rule."
         }
     }
 
