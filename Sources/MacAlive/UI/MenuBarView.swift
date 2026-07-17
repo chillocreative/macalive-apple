@@ -18,14 +18,23 @@ struct MenuBarView: View {
                 .font(.headline)
 
             // Name the mechanism, not a vague "awake" — an assertion and a pmset
-            // override protect against very different things.
-            Label(coordinator.decision.statusText, systemImage: coordinator.decision.symbolName)
-                .font(.subheadline)
-                .foregroundStyle(coordinator.decision == .idle ? .secondary : .primary)
-                // The status text can run to "Awake — idle sleep blocked (lid
-                // must stay open)"; without this it silently truncates inside
-                // the fixed-width frame below instead of wrapping.
-                .fixedSize(horizontal: false, vertical: true)
+            // override protect against very different things. Also takes
+            // overrideStatus, not just decision: decision is SleepPolicy's
+            // pure statement of what SHOULD be held, and would keep claiming
+            // "lid close overridden" even if the privileged pmset command
+            // underneath it just failed. Silently claiming protection the
+            // user does not have is exactly the dishonesty this app exists
+            // to avoid.
+            Label(
+                coordinator.decision.statusText(overrideStatus: coordinator.overrideStatus),
+                systemImage: coordinator.decision.symbolName
+            )
+            .font(.subheadline)
+            .foregroundStyle(coordinator.decision == .idle ? .secondary : .primary)
+            // The status text can run to "Awake — idle sleep blocked (lid
+            // must stay open)"; without this it silently truncates inside
+            // the fixed-width frame below instead of wrapping.
+            .fixedSize(horizontal: false, vertical: true)
 
             // On battery, every IOPM assertion fails immediately
             // (kAssertionTypeNotValidOnBatt) — only `pmset disablesleep`
@@ -35,6 +44,24 @@ struct MenuBarView: View {
             Text(coordinator.powerSource.statusText)
                 .font(.caption)
                 .foregroundStyle(.secondary)
+
+            // Default off, per this toggle's own brief: turning it on can
+            // leave the Mac unable to sleep at all if the app later dies
+            // badly, so it must never be silently defaulted on. Turning it
+            // on when sudoers isn't installed yet routes through
+            // `setLidProtectionOn`, which offers the one-time install
+            // prompt; cancelling it is a normal outcome and leaves this
+            // toggle truthfully back at off, not stuck claiming success.
+            Toggle(
+                "Lid-close protection",
+                isOn: Binding(
+                    get: { coordinator.lidProtectionOn },
+                    set: { newValue in
+                        Task { await coordinator.setLidProtectionOn(newValue) }
+                    }
+                )
+            )
+            .font(.subheadline)
 
             if !coordinator.sessions.isEmpty {
                 Divider()
@@ -97,14 +124,21 @@ struct MenuBarView: View {
 }
 
 extension SleepDecision {
-    var statusText: String {
+    /// `overrideStatus` is `Coordinator.overrideStatus` -- the override's
+    /// OWN bookkeeping, not this decision. For `.assertionPlusOverride`,
+    /// SleepPolicy has already decided the override SHOULD be held, but
+    /// that says nothing about whether the privileged `pmset` command
+    /// underneath it actually succeeded; only `overrideStatus` knows that.
+    func statusText(overrideStatus: SleepOverrideStatus) -> String {
         switch self {
         case .idle:
             "Idle — no agents detected"
         case .assertionOnly:
             "Awake — idle sleep blocked (lid must stay open)"
         case .assertionPlusOverride:
-            "Awake — idle sleep blocked, lid close overridden"
+            overrideStatus == .on
+                ? "Awake — idle sleep blocked, lid close overridden"
+                : "Awake — idle sleep blocked; lid-close override failed (lid must stay open)"
         case .needsSudoers:
             "Awake — idle sleep blocked; lid protection needs setup"
         }

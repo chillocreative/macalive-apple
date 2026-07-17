@@ -157,6 +157,100 @@ private func makeSessionScanner(
     return ClaudeSessionScanner(source: source, projectsRoot: root)
 }
 
+/// Records every `pmset` call this fake receives, in order, so tests can
+/// assert not just that recovery/enable/disable happened but that they
+/// happened in the right sequence relative to each other. Mirrors
+/// `FakePMSetRunner` in SleepOverrideTests.swift, duplicated per this
+/// project's one-small-fake-per-test-file convention (see
+/// `FakePowerSourceMonitor`'s doc comment above).
+private final class FakeCoordinatorPMSetRunner: PMSetRunning, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _calls: [Bool] = []
+    private var _enableSucceeds = true
+    private var _disableSucceeds = true
+
+    var calls: [Bool] { lock.withLock { _calls } }
+    var enableSucceeds: Bool {
+        get { lock.withLock { _enableSucceeds } }
+        set { lock.withLock { _enableSucceeds = newValue } }
+    }
+    var disableSucceeds: Bool {
+        get { lock.withLock { _disableSucceeds } }
+        set { lock.withLock { _disableSucceeds = newValue } }
+    }
+
+    func run(enable: Bool) -> Bool {
+        lock.withLock { _calls.append(enable) }
+        return enable ? enableSucceeds : disableSucceeds
+    }
+}
+
+/// Mirrors `FakeFileSource` in SleepOverrideTests.swift -- duplicated per
+/// this file's own fake-per-file convention rather than shared.
+private final class FakeCoordinatorOverrideFileSource: SleepOverrideFileSource, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _exists: Bool
+    init(exists: Bool = false) { _exists = exists }
+    var exists: Bool {
+        get { lock.withLock { _exists } }
+        set { lock.withLock { _exists = newValue } }
+    }
+    func stateFileExists() -> Bool { exists }
+    func writeStateFile() -> Bool {
+        lock.withLock { _exists = true }
+        return true
+    }
+    func removeStateFile() -> Bool {
+        lock.withLock { _exists = false }
+        return true
+    }
+}
+
+/// Mirrors `FakeSudoersFileSource` in SudoersInstallerTests.swift, with one
+/// addition: a successful `run()` here flips `installsInto`'s `ruleExists`
+/// to true, standing in for what a real install() actually writing
+/// `/etc/sudoers.d/macalive` would have done -- the two live counterparts
+/// only agree with each other through the real filesystem, so this fake
+/// pair needs its own explicit wiring to reproduce that.
+private final class FakeCoordinatorSudoersFileSource: SudoersFileSource, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _ruleExists: Bool
+    init(ruleExists: Bool = false) { _ruleExists = ruleExists }
+    var ruleExists: Bool {
+        get { lock.withLock { _ruleExists } }
+        set { lock.withLock { _ruleExists = newValue } }
+    }
+    func writeTemporaryFile(contents: String) -> String? {
+        "/fake/tmp/macalive-sudoers-coordinator-test"
+    }
+    func removeTemporaryFile(atPath path: String) {}
+    func ruleFileExists() -> Bool { ruleExists }
+}
+
+private final class FakeCoordinatorSudoersPrivilegedRunner: SudoersPrivilegedRunning, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _result: SudoersPrivilegedResult = .succeeded
+    private var _commands: [String] = []
+    /// See FakeCoordinatorSudoersFileSource's doc comment on why this link
+    /// exists.
+    weak var installsInto: FakeCoordinatorSudoersFileSource?
+
+    var result: SudoersPrivilegedResult {
+        get { lock.withLock { _result } }
+        set { lock.withLock { _result = newValue } }
+    }
+    var commands: [String] { lock.withLock { _commands } }
+
+    func run(command: String) -> SudoersPrivilegedResult {
+        lock.withLock { _commands.append(command) }
+        let outcome = result
+        if outcome == .succeeded {
+            installsInto?.ruleExists = true
+        }
+        return outcome
+    }
+}
+
 @MainActor
 @Suite("Coordinator")
 struct CoordinatorTests {
@@ -440,5 +534,232 @@ struct CoordinatorTests {
         await coordinator.tick()
 
         #expect(coordinator.sessions.map(\.id) == ["recent-session"])
+    }
+
+    // MARK: - Part A: SleepOverride wiring
+
+    @Test("the assertionPlusOverride decision enables the pmset override")
+    func holdsOverrideDecisionEnablesOverride() async {
+        let scanner = FakeScanner()
+        let pmset = FakeCoordinatorPMSetRunner()
+        let sleepOverride = SleepOverride(pmset: pmset, fileSource: FakeCoordinatorOverrideFileSource())
+        let sudoersInstaller = SudoersInstaller(
+            username: "alice", privileged: FakeCoordinatorSudoersPrivilegedRunner(),
+            fileSource: FakeCoordinatorSudoersFileSource(ruleExists: true))
+        let coordinator = Coordinator(
+            scanner: scanner, assertion: FakeAssertion(),
+            sleepOverride: sleepOverride, sudoersInstaller: sudoersInstaller)
+        scanner.agents = [agent(101)]
+        coordinator.lidProtectionOn = true
+
+        await coordinator.tick()
+
+        #expect(coordinator.decision == .assertionPlusOverride)
+        #expect(pmset.calls == [true])
+        #expect(sleepOverride.status == .on)
+        #expect(coordinator.overrideStatus == .on)
+    }
+
+    @Test("turning lid protection off disables an override that was on")
+    func turningOffLidProtectionDisablesOverride() async {
+        let scanner = FakeScanner()
+        let pmset = FakeCoordinatorPMSetRunner()
+        let sleepOverride = SleepOverride(pmset: pmset, fileSource: FakeCoordinatorOverrideFileSource())
+        let sudoersInstaller = SudoersInstaller(
+            username: "alice", privileged: FakeCoordinatorSudoersPrivilegedRunner(),
+            fileSource: FakeCoordinatorSudoersFileSource(ruleExists: true))
+        let coordinator = Coordinator(
+            scanner: scanner, assertion: FakeAssertion(),
+            sleepOverride: sleepOverride, sudoersInstaller: sudoersInstaller)
+        scanner.agents = [agent(101)]
+        coordinator.lidProtectionOn = true
+        await coordinator.tick()
+        #expect(sleepOverride.status == .on)
+
+        coordinator.lidProtectionOn = false
+        await coordinator.tick()
+
+        #expect(coordinator.decision == .assertionOnly)
+        #expect(sleepOverride.status == .off)
+        #expect(pmset.calls == [true, false])
+    }
+
+    @Test("needsSudoers keeps the assertion but never touches the override")
+    func needsSudoersNeverEnablesOverride() async {
+        let scanner = FakeScanner()
+        let pmset = FakeCoordinatorPMSetRunner()
+        let sleepOverride = SleepOverride(pmset: pmset, fileSource: FakeCoordinatorOverrideFileSource())
+        let sudoersInstaller = SudoersInstaller(
+            username: "alice", privileged: FakeCoordinatorSudoersPrivilegedRunner(),
+            fileSource: FakeCoordinatorSudoersFileSource(ruleExists: false))
+        let assertion = FakeAssertion()
+        let coordinator = Coordinator(
+            scanner: scanner, assertion: assertion,
+            sleepOverride: sleepOverride, sudoersInstaller: sudoersInstaller)
+        scanner.agents = [agent(101)]
+        coordinator.lidProtectionOn = true
+
+        await coordinator.tick()
+
+        #expect(coordinator.decision == .needsSudoers)
+        #expect(assertion.isHeld)
+        #expect(pmset.calls.isEmpty, "needsSudoers must never touch pmset")
+        #expect(sleepOverride.status == .off)
+    }
+
+    @Test("stop() releases the override as well as the assertion")
+    func stopReleasesOverride() async {
+        let scanner = FakeScanner()
+        let pmset = FakeCoordinatorPMSetRunner()
+        let sleepOverride = SleepOverride(pmset: pmset, fileSource: FakeCoordinatorOverrideFileSource())
+        let sudoersInstaller = SudoersInstaller(
+            username: "alice", privileged: FakeCoordinatorSudoersPrivilegedRunner(),
+            fileSource: FakeCoordinatorSudoersFileSource(ruleExists: true))
+        let coordinator = Coordinator(
+            scanner: scanner, assertion: FakeAssertion(),
+            sleepOverride: sleepOverride, sudoersInstaller: sudoersInstaller)
+        scanner.agents = [agent(101)]
+        coordinator.lidProtectionOn = true
+        await coordinator.tick()
+        #expect(sleepOverride.status == .on)
+
+        await coordinator.stop()
+
+        #expect(sleepOverride.status == .off)
+        #expect(coordinator.overrideStatus == .off)
+    }
+
+    @Test("a failed enable() is reflected honestly, not reported as protected")
+    func failedEnableIsHonestlyReported() async {
+        let scanner = FakeScanner()
+        let pmset = FakeCoordinatorPMSetRunner()
+        pmset.enableSucceeds = false
+        let sleepOverride = SleepOverride(pmset: pmset, fileSource: FakeCoordinatorOverrideFileSource())
+        let sudoersInstaller = SudoersInstaller(
+            username: "alice", privileged: FakeCoordinatorSudoersPrivilegedRunner(),
+            fileSource: FakeCoordinatorSudoersFileSource(ruleExists: true))
+        let coordinator = Coordinator(
+            scanner: scanner, assertion: FakeAssertion(),
+            sleepOverride: sleepOverride, sudoersInstaller: sudoersInstaller)
+        scanner.agents = [agent(101)]
+        coordinator.lidProtectionOn = true
+
+        await coordinator.tick()
+
+        #expect(
+            coordinator.decision == .assertionPlusOverride,
+            "the policy still says the override should be held")
+        #expect(
+            coordinator.overrideStatus == .failed,
+            "but the actual mechanism state must say it failed, not silently claim protection")
+        #expect(coordinator.overrideStatus != .on)
+    }
+
+    // MARK: - Part B: launch-time recovery
+
+    @Test("launch() recovers a stranded override before the poll loop can start")
+    func launchRecoversBeforePollStarts() async throws {
+        let scanner = FakeScanner()
+        let pmset = FakeCoordinatorPMSetRunner()
+        // Simulates a previous run that enabled the override and crashed
+        // before cleaning up: the marker is already present at launch.
+        let fileSource = FakeCoordinatorOverrideFileSource(exists: true)
+        let sleepOverride = SleepOverride(pmset: pmset, fileSource: fileSource)
+        let coordinator = Coordinator(
+            scanner: scanner, assertion: FakeAssertion(), sleepOverride: sleepOverride)
+        var scans = scanner.scans.makeAsyncIterator()
+
+        await coordinator.launch(interval: .milliseconds(1))
+        _ = await scans.next()  // proves the poll loop actually started
+
+        await coordinator.stop()
+
+        // Recovery's `pmset disablesleep 0` must be the very first call this
+        // fake ever saw -- launch() runs it synchronously, before start()'s
+        // poll loop (the only other thing that could call enable()/disable())
+        // is even created.
+        #expect(pmset.calls.first == false, "recovery must run before the poll loop's first tick")
+        #expect(!fileSource.exists, "recovery must have cleared the stranded marker")
+    }
+
+    // MARK: - Part C: the lid-protection toggle and its install flow
+
+    @Test("setLidProtectionOn(true) turns protection on directly when sudoers is already installed")
+    func setLidProtectionOnSkipsInstallWhenAlreadyInstalled() async {
+        let privileged = FakeCoordinatorSudoersPrivilegedRunner()
+        let sudoersInstaller = SudoersInstaller(
+            username: "alice", privileged: privileged,
+            fileSource: FakeCoordinatorSudoersFileSource(ruleExists: true))
+        let coordinator = Coordinator(
+            scanner: FakeScanner(), assertion: FakeAssertion(), sudoersInstaller: sudoersInstaller)
+
+        await coordinator.setLidProtectionOn(true)
+
+        #expect(coordinator.lidProtectionOn)
+        #expect(privileged.commands.isEmpty, "already installed -- no prompt should be offered")
+    }
+
+    @Test("setLidProtectionOn(true) offers the sudoers install when missing, and turns protection on once it succeeds")
+    func setLidProtectionOnInstallsSudoersWhenMissing() async {
+        let privileged = FakeCoordinatorSudoersPrivilegedRunner()
+        let fileSource = FakeCoordinatorSudoersFileSource(ruleExists: false)
+        privileged.installsInto = fileSource
+        let sudoersInstaller = SudoersInstaller(
+            username: "alice", privileged: privileged, fileSource: fileSource)
+        let coordinator = Coordinator(
+            scanner: FakeScanner(), assertion: FakeAssertion(), sudoersInstaller: sudoersInstaller)
+
+        await coordinator.setLidProtectionOn(true)
+
+        #expect(privileged.commands.count == 1, "the install prompt must have been offered exactly once")
+        #expect(coordinator.sudoersInstalled)
+        #expect(coordinator.lidProtectionOn)
+    }
+
+    @Test("cancelling the sudoers install prompt leaves protection off, truthfully")
+    func setLidProtectionOnLeavesOffWhenInstallIsCancelled() async {
+        let privileged = FakeCoordinatorSudoersPrivilegedRunner()
+        privileged.result = .cancelled
+        let fileSource = FakeCoordinatorSudoersFileSource(ruleExists: false)
+        privileged.installsInto = fileSource
+        let sudoersInstaller = SudoersInstaller(
+            username: "alice", privileged: privileged, fileSource: fileSource)
+        let coordinator = Coordinator(
+            scanner: FakeScanner(), assertion: FakeAssertion(), sudoersInstaller: sudoersInstaller)
+
+        await coordinator.setLidProtectionOn(true)
+
+        #expect(!coordinator.sudoersInstalled)
+        #expect(!coordinator.lidProtectionOn, "cancelling must not silently turn protection on")
+    }
+
+    @Test("setLidProtectionOn(false) always turns protection off immediately, no privileged operation needed")
+    func setLidProtectionOffNeedsNoInstall() async {
+        let privileged = FakeCoordinatorSudoersPrivilegedRunner()
+        let sudoersInstaller = SudoersInstaller(
+            username: "alice", privileged: privileged, fileSource: FakeCoordinatorSudoersFileSource())
+        let coordinator = Coordinator(
+            scanner: FakeScanner(), assertion: FakeAssertion(), sudoersInstaller: sudoersInstaller)
+        coordinator.lidProtectionOn = true
+
+        await coordinator.setLidProtectionOn(false)
+
+        #expect(!coordinator.lidProtectionOn)
+        #expect(privileged.commands.isEmpty)
+    }
+
+    @Test("refreshSudoersInstalled() re-reads isInstalled() on demand, not on a poll")
+    func refreshSudoersInstalledRereadsFileSource() async {
+        let fileSource = FakeCoordinatorSudoersFileSource(ruleExists: false)
+        let sudoersInstaller = SudoersInstaller(
+            username: "alice", privileged: FakeCoordinatorSudoersPrivilegedRunner(), fileSource: fileSource)
+        let coordinator = Coordinator(
+            scanner: FakeScanner(), assertion: FakeAssertion(), sudoersInstaller: sudoersInstaller)
+        #expect(!coordinator.sudoersInstalled)
+
+        fileSource.ruleExists = true
+        coordinator.refreshSudoersInstalled()
+
+        #expect(coordinator.sudoersInstalled)
     }
 }

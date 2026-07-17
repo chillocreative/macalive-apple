@@ -19,13 +19,31 @@ public final class Coordinator: ObservableObject {
     @Published public private(set) var sessions: [ClaudeSession] = []
     @Published public var lidProtectionOn: Bool = false
 
-    /// Wired up in phase 4, when SudoersInstaller lands.
-    public var sudoersInstalled: Bool = false
+    /// Whether the sudoers rule `SudoersInstaller` needs is currently on
+    /// disk. Only re-checked by `refreshSudoersInstalled()` and at init --
+    /// deliberately NOT part of the 5s `tick()` poll. This only ever changes
+    /// in response to an explicit install/remove action, so stat-ing it on
+    /// a timer would be exactly the always-on polling this project has
+    /// avoided since phase 1 for everything else.
+    @Published public private(set) var sudoersInstalled: Bool
+
+    /// What `SleepOverride.status` actually is, refreshed every time
+    /// `apply()` calls `enable()`/`disable()` and again by `stop()`. Exists
+    /// alongside `decision` (rather than folded into it) because `decision`
+    /// is SleepPolicy's pure statement of what SHOULD be held, and must stay
+    /// that regardless of whether the privileged command underneath it
+    /// actually succeeded. A `decision` of `.assertionPlusOverride` paired
+    /// with `overrideStatus != .on` is precisely the case the UI must catch
+    /// -- see MenuBarView, which reads both rather than trusting `decision`
+    /// alone to mean the user has lid-close protection.
+    @Published public private(set) var overrideStatus: SleepOverrideStatus = .off
 
     private let scanner: any ProcessScanning
     private let assertion: any SleepAsserting
     private let powerMonitor: any PowerSourceMonitoring
     private let sessionScanner: ClaudeSessionScanner
+    private let sleepOverride: SleepOverride
+    private let sudoersInstaller: SudoersInstaller
     private var pollTask: Task<Void, Never>?
 
     /// Sessions whose transcript hasn't been touched within this window are
@@ -44,12 +62,19 @@ public final class Coordinator: ObservableObject {
         scanner: any ProcessScanning,
         assertion: any SleepAsserting,
         powerMonitor: any PowerSourceMonitoring = LivePowerSourceMonitor(),
-        sessionScanner: ClaudeSessionScanner = ClaudeSessionScanner()
+        sessionScanner: ClaudeSessionScanner = ClaudeSessionScanner(),
+        sleepOverride: SleepOverride = SleepOverride(),
+        sudoersInstaller: SudoersInstaller = SudoersInstaller()
     ) {
         self.scanner = scanner
         self.assertion = assertion
         self.powerMonitor = powerMonitor
         self.sessionScanner = sessionScanner
+        self.sleepOverride = sleepOverride
+        self.sudoersInstaller = sudoersInstaller
+        // Read once at construction, not on every poll -- see this
+        // property's own doc comment for why.
+        self.sudoersInstalled = sudoersInstaller.isInstalled()
         self.powerSource = powerMonitor.current
 
         // The OS (or the fake, in tests) pushes changes; this is not polled,
@@ -59,6 +84,28 @@ public final class Coordinator: ObservableObject {
         self.powerMonitor.onChange { [weak self] newSource in
             self?.powerSource = newSource
         }
+    }
+
+    /// Recovers a stranded override left by a previous run's unclean exit
+    /// (crash, force-quit, `kill -9`), then starts the poll loop. Callers
+    /// (`AppDelegate.applicationDidFinishLaunching`) must call this exactly
+    /// once, at process launch -- never call this again after a `stop()`
+    /// within the same run; that would incorrectly undo an override THIS
+    /// process itself just turned on, because `recoverIfNeeded()` cannot
+    /// distinguish "stranded by a previous run" from "on right now, on
+    /// purpose" (see `start()`, which is what an in-process restart should
+    /// call instead).
+    ///
+    /// Recovery must complete before anything in this process can call
+    /// `sleepOverride.enable()`. Calling it here as a plain, non-`async`
+    /// statement ahead of `await start(...)` guarantees that ordering
+    /// structurally: `recoverIfNeeded()` runs synchronously to completion
+    /// (it holds `SleepOverride`'s own lock and touches only the filesystem
+    /// and, at most, one `pmset` invocation) before `start()`'s body -- and
+    /// therefore the poll loop that could call `enable()` -- ever begins.
+    public func launch(interval: Duration = .seconds(5)) async {
+        sleepOverride.recoverIfNeeded()
+        await start(interval: interval)
     }
 
     public func start(interval: Duration = .seconds(5)) async {
@@ -105,11 +152,50 @@ public final class Coordinator: ObservableObject {
         // await its own completion. Not reachable today; keep it that way.
         await task?.value
         assertion.release()
+        // Mirrors the assertion release right above: whatever the override
+        // was doing, it must not outlive a stopped coordinator either.
+        sleepOverride.release()
+        overrideStatus = sleepOverride.status
         decision = .idle
         // Otherwise the menu would keep listing agents/sessions from the
         // last poll even though nothing is being scanned anymore.
         agents = []
         sessions = []
+    }
+
+    /// Called by the UI toggle. Turning protection on when sudoers isn't
+    /// installed offers the one-time install prompt (a single `osascript`
+    /// administrator-privileges dialog, via `SudoersInstaller.install()`);
+    /// the user cancelling that is a normal outcome, the same as dismissing
+    /// any other macOS auth prompt -- `lidProtectionOn` is left off rather
+    /// than the toggle silently reporting success for something that never
+    /// actually happened. Turning protection off never needs a privileged
+    /// operation, so it always takes effect immediately.
+    public func setLidProtectionOn(_ on: Bool) async {
+        guard on else {
+            lidProtectionOn = false
+            return
+        }
+        if !sudoersInstalled {
+            // `install()` shells out to `osascript` and blocks on the auth
+            // prompt -- run it off the main actor so the menu stays
+            // responsive while it's up, same as scanning does in `tick()`.
+            let installer = sudoersInstaller
+            _ = await Task.detached(priority: .userInitiated) { installer.install() }.value
+            refreshSudoersInstalled()
+        }
+        // Only actually on if sudoers is confirmed installed -- covers both
+        // "already was" and "the install above just succeeded"; a
+        // cancelled or failed install leaves `sudoersInstalled` false here,
+        // so this correctly leaves protection off too.
+        lidProtectionOn = sudoersInstalled
+    }
+
+    /// Re-reads whether the sudoers rule is on disk. Called after an
+    /// install/remove flow completes -- deliberately not part of `tick()`'s
+    /// poll; see `sudoersInstalled`'s own doc comment for why.
+    public func refreshSudoersInstalled() {
+        sudoersInstalled = sudoersInstaller.isInstalled()
     }
 
     public func tick() async {
@@ -137,6 +223,24 @@ public final class Coordinator: ObservableObject {
         } else {
             assertion.release()
         }
+
+        // Mirrors the assertion handling immediately above: only
+        // `.assertionPlusOverride` holds the override; every other decision
+        // -- including `.needsSudoers`, which still holds the assertion --
+        // releases it. `.needsSudoers` must never reach `enable()`: sudoers
+        // isn't installed, so the privileged command would just fail, and
+        // more importantly this is the one branch that must never even try.
+        if decision.holdsOverride {
+            _ = sleepOverride.enable()
+        } else {
+            sleepOverride.disable()
+        }
+        // Read back the override's own bookkeeping rather than trusting
+        // holdsOverride alone -- if enable() failed, `status` is `.failed`,
+        // and this is how the UI finds out instead of the (unchanged)
+        // `decision` alone implying protection that was never actually
+        // achieved.
+        overrideStatus = sleepOverride.status
     }
 
     private static func recentSessions(_ sessions: [ClaudeSession]) -> [ClaudeSession] {

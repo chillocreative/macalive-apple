@@ -3,21 +3,39 @@ import SwiftUI
 
 @main
 struct MacAliveApp: App {
-    @StateObject private var coordinator = Coordinator(
-        scanner: ProcessScanner(), assertion: PowerAssertion())
+    // Runs eagerly at process launch (unlike MenuBarExtra(.window)'s lazily
+    // built content) and is what actually owns startup/termination now --
+    // see AppDelegate's own doc comment.
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
     var body: some Scene {
         // .window, not .menu: the .menu style blocks the runloop and ignores isPresented.
         MenuBarExtra {
-            MenuBarView(coordinator: coordinator)
+            MenuBarView(coordinator: appDelegate.coordinator)
         } label: {
-            // The poll starts from the label, not the popover contents: with
-            // .window style the contents are built lazily on first click, so
-            // starting there left the app doing nothing until the user opened it.
-            Image(systemName: coordinator.decision.symbolName)
-                .task { await coordinator.start() }
+            MenuBarLabel(coordinator: appDelegate.coordinator)
         }
         .menuBarExtraStyle(.window)
+    }
+}
+
+/// A genuine View, not a bare `Image(...)` built inline in the scene
+/// closure above -- `@ObservedObject` here is what actually subscribes to
+/// `coordinator`'s published changes. `AppDelegate` is a plain
+/// `NSApplicationDelegate`, not an `ObservableObject`, so without this
+/// SwiftUI would have no way to know the menu bar icon needs to update
+/// when `decision` changes.
+///
+/// This label still builds eagerly, exactly as it did before phase 4 -- the
+/// laziness this project has worked around belongs to
+/// `MenuBarExtra(.window)`'s CONTENT (the popover), never its label.
+/// Startup itself has moved to `AppDelegate.applicationDidFinishLaunching`,
+/// not here; nothing about this view starts or stops the poll.
+private struct MenuBarLabel: View {
+    @ObservedObject var coordinator: Coordinator
+
+    var body: some View {
+        Image(systemName: coordinator.decision.symbolName)
     }
 }
 
