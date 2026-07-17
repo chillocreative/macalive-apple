@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 
 @testable import MacAliveCore
@@ -5,29 +6,60 @@ import Testing
 /// Shared timeline both fakes append to, so a test can assert *ordering*
 /// across the state file and the privileged command -- not just that each
 /// happened, which is the property that actually keeps this file safe.
-private final class EventLog {
-    private(set) var events: [String] = []
-    func record(_ event: String) { events.append(event) }
+///
+/// Locked internally (not just handed a `NSLock` by convention like
+/// `CoordinatorTests`' `FakeScanner`) because the concurrency test below
+/// drives `SleepOverride` from multiple threads at once, and this log is
+/// shared by both fakes -- an unsynchronized `[String]` would itself race
+/// and corrupt/crash under that, which would prove nothing about whether
+/// `SleepOverride`'s own lock works.
+private final class EventLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _events: [String] = []
+    var events: [String] { lock.withLock { _events } }
+    func record(_ event: String) { lock.withLock { _events.append(event) } }
 }
 
-private final class FakePMSetRunner: PMSetRunning {
+private final class FakePMSetRunner: PMSetRunning, @unchecked Sendable {
     private let log: EventLog
-    var enableSucceeds = true
-    var disableSucceeds = true
+    private let lock = NSLock()
+    private var _enableSucceeds = true
+    private var _disableSucceeds = true
+    var enableSucceeds: Bool {
+        get { lock.withLock { _enableSucceeds } }
+        set { lock.withLock { _enableSucceeds = newValue } }
+    }
+    var disableSucceeds: Bool {
+        get { lock.withLock { _disableSucceeds } }
+        set { lock.withLock { _disableSucceeds = newValue } }
+    }
 
     init(log: EventLog) { self.log = log }
 
     func run(enable: Bool) -> Bool {
         log.record(enable ? "pmset enable" : "pmset disable")
-        return enable ? enableSucceeds : disableSucceeds
+        return lock.withLock { enable ? _enableSucceeds : _disableSucceeds }
     }
 }
 
-private final class FakeFileSource: SleepOverrideFileSource {
+private final class FakeFileSource: SleepOverrideFileSource, @unchecked Sendable {
     private let log: EventLog
-    var exists = false
-    var writeSucceeds = true
-    var removeSucceeds = true
+    private let lock = NSLock()
+    private var _exists = false
+    private var _writeSucceeds = true
+    private var _removeSucceeds = true
+    var exists: Bool {
+        get { lock.withLock { _exists } }
+        set { lock.withLock { _exists = newValue } }
+    }
+    var writeSucceeds: Bool {
+        get { lock.withLock { _writeSucceeds } }
+        set { lock.withLock { _writeSucceeds = newValue } }
+    }
+    var removeSucceeds: Bool {
+        get { lock.withLock { _removeSucceeds } }
+        set { lock.withLock { _removeSucceeds = newValue } }
+    }
 
     init(log: EventLog) { self.log = log }
 
@@ -35,16 +67,20 @@ private final class FakeFileSource: SleepOverrideFileSource {
 
     func writeStateFile() -> Bool {
         log.record("write state file")
-        guard writeSucceeds else { return false }
-        exists = true
-        return true
+        return lock.withLock {
+            guard _writeSucceeds else { return false }
+            _exists = true
+            return true
+        }
     }
 
     func removeStateFile() -> Bool {
         log.record("remove state file")
-        guard removeSucceeds else { return false }
-        exists = false
-        return true
+        return lock.withLock {
+            guard _removeSucceeds else { return false }
+            _exists = false
+            return true
+        }
     }
 }
 
@@ -241,5 +277,81 @@ struct SleepOverrideTests {
         #expect(override.disable())
 
         #expect(log.events.isEmpty)
+    }
+
+    // Finding 3: the entire design's safety rests on the marker file existing
+    // whenever the kernel override is on. `enable()`'s early-return for
+    // "already on" must not just trust that -- it must re-verify the marker
+    // is still there and restore it if something outside this class (a
+    // deleted file, a disk problem) made it vanish. Otherwise the next
+    // launch's `recoverIfNeeded()` finds nothing and never fires, and the
+    // Mac stays stranded forever.
+    @Test("enable() restores a vanished marker when the override already believes it's on")
+    func enableRestoresVanishedMarkerWhenAlreadyOn() {
+        let log = EventLog()
+        let (override, _, fileSource) = makeOverride(log: log)
+        #expect(override.enable())
+        #expect(fileSource.exists)
+
+        // Simulate the marker being lost by something outside this class,
+        // without ever calling disable() -- the override's own bookkeeping
+        // still says `.on`.
+        fileSource.exists = false
+
+        #expect(override.enable())
+
+        #expect(fileSource.exists, "a lost marker while genuinely on must be rewritten, not ignored")
+        #expect(override.status == .on)
+    }
+
+    @Test("enable() does not rewrite the marker when it is still present")
+    func enableLeavesPresentMarkerAlone() {
+        let log = EventLog()
+        let (override, _, _) = makeOverride(log: log)
+        #expect(override.enable())
+
+        #expect(override.enable())
+
+        // Only one write should ever have happened -- the second `enable()`
+        // call found the marker already there and had nothing to restore.
+        #expect(log.events == ["write state file", "pmset enable"])
+    }
+
+    // Finding 2: `status` used to be an unsynchronized `var` on a plain
+    // class. Task 4c calls enable()/disable() from the @MainActor
+    // Coordinator and release() from a DispatchSourceSignal handler on a
+    // different queue -- concurrently, by design. This drives all three
+    // from many threads at once and checks that the marker and the status
+    // this class reports never disagree, which they could not do if two
+    // calls were allowed to interleave their check-then-act steps.
+    @Test("concurrent enable()/disable()/release() from multiple threads never corrupts state")
+    func concurrentAccessDoesNotCorruptState() async {
+        let log = EventLog()
+        let (override, _, fileSource) = makeOverride(log: log)
+
+        await withTaskGroup(of: Void.self) { group in
+            for i in 0..<300 {
+                group.addTask {
+                    switch i % 3 {
+                    case 0: override.enable()
+                    case 1: override.disable()
+                    default: override.release()
+                    }
+                }
+            }
+        }
+
+        // Every call in this test succeeds (no injected failures), so the
+        // only possible end states are the two "settled" ones -- and
+        // whichever it is, the marker must agree with it. If the lock ever
+        // let two calls interleave their check-then-act steps, this
+        // invariant is exactly what would break: e.g. status == .on with
+        // the marker missing, which is how a Mac gets stranded with no
+        // evidence left to recover from.
+        switch override.status {
+        case .on: #expect(fileSource.exists)
+        case .off: #expect(!fileSource.exists)
+        case .failed: Issue.record("no failure was ever injected in this test")
+        }
     }
 }
