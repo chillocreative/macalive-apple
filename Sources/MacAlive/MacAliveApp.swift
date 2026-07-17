@@ -11,7 +11,9 @@ struct MacAliveApp: App {
     var body: some Scene {
         // .window, not .menu: the .menu style blocks the runloop and ignores isPresented.
         MenuBarExtra {
-            MenuBarView(coordinator: appDelegate.coordinator)
+            MenuBarView(
+                coordinator: appDelegate.coordinator,
+                onOpenSettings: { appDelegate.showSettings() })
         } label: {
             MenuBarLabel(coordinator: appDelegate.coordinator)
         }

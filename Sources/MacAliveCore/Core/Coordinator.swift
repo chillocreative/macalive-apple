@@ -243,6 +243,16 @@ public final class Coordinator: ObservableObject {
         sudoersInstalled = sudoersInstaller.isInstalled()
     }
 
+    /// Lets Task 5c's Settings allowlist editor reach the running scanner
+    /// without a relaunch. Only takes effect if `scanner` happens to
+    /// implement `AgentRuleUpdating` -- true for `ReloadableProcessScanner`,
+    /// the type `AppDelegate` actually constructs, and silently a no-op for
+    /// a bare `ProcessScanner` or a test's fake scanner that doesn't, rather
+    /// than crashing on a capability a caller doesn't have.
+    public func updateAgentRules(_ rules: [AgentRule]) {
+        (scanner as? AgentRuleUpdating)?.updateRules(rules)
+    }
+
     public func tick() async {
         // Scanning walks every pid and sysctls the candidates; listing
         // sessions reads ~/.claude/projects. Both are filesystem/kernel I/O,

@@ -4,6 +4,11 @@ import SwiftUI
 
 struct MenuBarView: View {
     @ObservedObject var coordinator: Coordinator
+    /// Opens (or focuses) the Settings window. A closure, not a direct
+    /// `AppDelegate` reference: this view only needs the one action, and
+    /// stays free to be previewed/tested without constructing a whole
+    /// `AppDelegate`.
+    let onOpenSettings: () -> Void
 
     /// Non-Claude agents (aider, codex, …) have no `.claude/projects`
     /// transcript to read, so unlike Claude they can only be shown by name —
@@ -95,6 +100,11 @@ struct MenuBarView: View {
             }
 
             Divider()
+
+            Button("Settings…") {
+                onOpenSettings()
+            }
+            .keyboardShortcut(",")
 
             Button("Quit MacAlive") {
                 NSApplication.shared.terminate(nil)

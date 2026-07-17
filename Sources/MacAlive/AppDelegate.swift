@@ -23,6 +23,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// separate `SleepOverride` instances would each keep their own,
     /// disagreeing idea of whether the kernel override is currently on.
     private let sleepOverride = SleepOverride()
+
+    /// Read once at startup to seed the scanner -- Task 5c's Settings window
+    /// re-reads and re-saves through its own `AgentRulesStore` instance
+    /// (both are stateless wrappers over the same `agents.json`, so two
+    /// instances agree with each other the same way two `SudoersInstaller`s
+    /// do: through the real filesystem).
+    private let rulesStore = AgentRulesStore()
     let coordinator: Coordinator
 
     /// Retained for as long as the app runs -- a `DispatchSourceSignal`
@@ -31,9 +38,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var sigtermSource: DispatchSourceSignal?
     private var sigintSource: DispatchSourceSignal?
 
+    /// Created lazily on the first "Settings…" click and then reused --
+    /// see `showSettings()`. Nil until then, never torn down while the app
+    /// runs (closing the window hides it; see `SettingsWindowController`'s
+    /// own `isReleasedWhenClosed` comment on why).
+    private var settingsWindowController: SettingsWindowController?
+
     override init() {
+        // ReloadableProcessScanner, not a bare ProcessScanner: Task 5c's
+        // Settings allowlist editor needs to push edits into the running
+        // scanner without a relaunch -- see Coordinator.updateAgentRules.
+        // Seeded from AgentRulesStore.load() here so a user's saved
+        // agents.json rules are already active on the very first scan.
+        let scanner = ReloadableProcessScanner(rules: rulesStore.load().rules)
         coordinator = Coordinator(
-            scanner: ProcessScanner(), assertion: PowerAssertion(), sleepOverride: sleepOverride)
+            scanner: scanner, assertion: PowerAssertion(), sleepOverride: sleepOverride)
         super.init()
     }
 
@@ -44,6 +63,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // `enable()`. See `Coordinator.launch()`'s own doc comment for why
         // that ordering is structural here, not incidental.
         Task { await coordinator.launch() }
+    }
+
+    /// Opens the Settings window, or focuses it if it's already open --
+    /// never a second window. See `SettingsWindowController`'s own header
+    /// comment for why this is a hand-built `NSWindow` rather than a
+    /// SwiftUI `Settings` scene.
+    func showSettings() {
+        let controller = settingsWindowController ?? SettingsWindowController(coordinator: coordinator)
+        settingsWindowController = controller
+        controller.show()
     }
 
     /// The normal-quit path (menu Quit, Dock quit, `osascript ... quit`, a

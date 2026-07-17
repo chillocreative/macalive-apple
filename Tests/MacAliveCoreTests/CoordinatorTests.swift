@@ -4,11 +4,13 @@ import Testing
 
 @testable import MacAliveCore
 
-private final class FakeScanner: ProcessScanning, @unchecked Sendable {
+private final class FakeScanner: ProcessScanning, AgentRuleUpdating, @unchecked Sendable {
     private let lock = NSLock()
     private var _agents: [DetectedAgent] = []
     private var _scanCount = 0
     private var _isGateArmed = false
+    private var _lastUpdatedRules: [AgentRule]?
+    private var _updateRulesCallCount = 0
     private let gate = DispatchSemaphore(value: 0)
     private let continuation: AsyncStream<Int>.Continuation
     /// Yields the running scan count once per `scan()` call, so a test can
@@ -27,6 +29,18 @@ private final class FakeScanner: ProcessScanning, @unchecked Sendable {
         set { lock.withLock { _agents = newValue } }
     }
     var scanCount: Int { lock.withLock { _scanCount } }
+    var lastUpdatedRules: [AgentRule]? { lock.withLock { _lastUpdatedRules } }
+    var updateRulesCallCount: Int { lock.withLock { _updateRulesCallCount } }
+
+    /// Conformance to `AgentRuleUpdating`, exercised by
+    /// `updateAgentRulesReachesAnUpdatingScanner` below -- Task 5c's Settings
+    /// allowlist editor calls this indirectly via `Coordinator.updateAgentRules`.
+    func updateRules(_ rules: [AgentRule]) {
+        lock.withLock {
+            _lastUpdatedRules = rules
+            _updateRulesCallCount += 1
+        }
+    }
 
     /// Arms a one-shot gate: the *next* `scan()` call still records itself
     /// (increments `scanCount`, yields to `scans`) but then blocks until
@@ -1124,5 +1138,38 @@ struct CoordinatorTests {
         coordinator.refreshSudoersInstalled()
 
         #expect(coordinator.sudoersInstalled)
+    }
+
+    // MARK: - Task 5c: allowlist edits reaching the running scanner
+
+    @Test("updateAgentRules forwards to a scanner that implements AgentRuleUpdating")
+    func updateAgentRulesReachesAnUpdatingScanner() {
+        let scanner = FakeScanner()
+        let coordinator = Coordinator(
+            scanner: scanner, assertion: FakeAssertion(),
+            sleepOverride: fakeSleepOverride(), sudoersInstaller: fakeSudoersInstaller())
+        let rules = [AgentRule(id: "custom", name: "Custom", command: "custom-cli")]
+
+        coordinator.updateAgentRules(rules)
+
+        #expect(scanner.updateRulesCallCount == 1)
+        #expect(scanner.lastUpdatedRules == rules)
+    }
+
+    @Test("updateAgentRules is a silent no-op against a scanner that does not implement AgentRuleUpdating")
+    func updateAgentRulesNoOpsAgainstAPlainScanner() {
+        // ProcessScanner itself does not conform to AgentRuleUpdating -- this
+        // proves the cast-based dispatch in updateAgentRules degrades safely
+        // instead of crashing when handed a scanner without that capability.
+        struct PlainScanner: ProcessScanning {
+            func scan() -> [DetectedAgent] { [] }
+        }
+        let coordinator = Coordinator(
+            scanner: PlainScanner(), assertion: FakeAssertion(),
+            sleepOverride: fakeSleepOverride(), sudoersInstaller: fakeSudoersInstaller())
+
+        coordinator.updateAgentRules([AgentRule(id: "custom", name: "Custom", command: "custom-cli")])
+        // No crash, and nothing to assert beyond that -- the point of this
+        // test is that the line above returns normally.
     }
 }
