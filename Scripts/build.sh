@@ -16,7 +16,8 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 cp "$BIN" "$APP/Contents/MacOS/MacAlive"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
-# Resources/ holds runtime data (agents.json); Info.plist is not one of them.
+# Resources/ holds bundle payload (MacAlive.icns, runtime data); Info.plist is
+# not one of them -- it belongs at Contents/, one level up, and is copied above.
 find Resources -type f ! -name Info.plist -exec cp {} "$APP/Contents/Resources/" \;
 
 # Ad-hoc signature. App Sandbox stays OFF by design: it would block process
