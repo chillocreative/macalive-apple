@@ -1053,25 +1053,34 @@ struct CoordinatorTests {
             coordinator.overrideStatus == .stranded,
             "recovery itself must report stranded when it cannot clear the marker")
 
-        // Let recovery's own call (already consumed above via launch()'s
-        // synchronous recoverIfNeeded()) and the poll loop's first real
-        // tick's disable() retry both actually happen before asserting
-        // anything about the aftermath.
+        // Recovery's own disable() must be the very first call this fake
+        // ever sees (mirrors launchRecoversBeforePollStarts's own proof of
+        // ordering, above); the poll loop's first real tick()'s disable()
+        // retry -- exactly what runs within ~5s of every real relaunch,
+        // since lid protection is off by default -- is the second.
         let firstCall = await pmsetCalls.next()
         #expect(firstCall == false, "recovery's own disable must be the first call")
         let secondCall = await pmsetCalls.next()
         #expect(secondCall == false, "the first tick's disable() retry, since lid protection is off")
 
+        // stop() awaits that in-flight tick to fully finish -- including
+        // apply()'s final `overrideStatus = sleepOverride.status` readback
+        // -- before returning. Checking overrideStatus right after the
+        // AsyncStream event above (instead of after this await) would be
+        // racy: `callEvents` yields the instant `pmset.run()` is *entered*,
+        // before apply() has gotten back around to reading `status`
+        // afterward, and would pass even against the unfixed code.
+        await coordinator.stop()
+
         #expect(
             coordinator.overrideStatus == .stranded,
             "a failed retry inside tick() must not overwrite .stranded with .failed -- this is the exact bug found on hardware")
+        #expect(fileSource.exists, "the marker must survive so recovery can keep retrying")
 
         let text = coordinator.decision.statusText(overrideStatus: coordinator.overrideStatus)
         #expect(
             text.contains("may be unable to sleep"),
             "the menu must warn the user outright, not silently show an idle/lid-open status: got \"\(text)\"")
-
-        await coordinator.stop()
     }
 
     @Test("once pmset starts succeeding again (sudoers restored), a stranded override heals: status returns to .off and the marker is removed")
