@@ -106,6 +106,36 @@ struct SudoersInstallerTests {
     }
 
     @Test(
+        "sudoers reserved words and structurally risky usernames are refused before anything is written or run, even though every individual character passes the allowlist",
+        arguments: [
+            // "ALL" in the user-spec position is the sudoers reserved word
+            // meaning "every user on the system" -- checked
+            // case-insensitively since the risk doesn't depend on case.
+            "ALL", "all", "All",
+            // Not a sudoers-syntax hole (root already has full privileges),
+            // but refused as defense in depth: this installer only expects
+            // to run as the interactive GUI user.
+            "root", "Root",
+            // A leading character that isn't a letter -- real macOS
+            // account names always start with a letter, so this narrows
+            // the safe set to match, and incidentally forecloses a
+            // leading "-" ever being read as a CLI option flag by some
+            // future caller.
+            "-alice", "-", "1alice", "_alice", ".alice",
+        ])
+    func reservedAndStructurallyRiskyUsernamesAreRefused(username: String) {
+        let (installer, privileged, fileSource) = makeInstaller(username: username)
+
+        let result = installer.install()
+
+        #expect(result == .unsafeUsername)
+        #expect(privileged.commands.isEmpty, "an unsafe username must never reach the privileged runner")
+        #expect(
+            fileSource.writtenContents.isEmpty,
+            "an unsafe username must never even be written to a temp file")
+    }
+
+    @Test(
         "usernames using only the characters real macOS account names allow are accepted",
         arguments: ["alice", "john.doe", "john_doe", "john-doe", "user123"])
     func safeUsernamesAreAccepted(username: String) {

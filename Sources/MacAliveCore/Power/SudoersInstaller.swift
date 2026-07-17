@@ -128,6 +128,31 @@ public struct SudoersInstaller: Sendable {
         "\(username) ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1\n"
     }
 
+    /// Reserved words / accounts that must never become the subject of the
+    /// generated sudoers rule line, even though every character in them
+    /// individually passes the allowlist below. Checked case-insensitively:
+    /// nothing about the risk these two names carry depends on case, and
+    /// there is no legitimate reason a real interactive macOS user account
+    /// would be named either one.
+    ///
+    ///  - `ALL` is a built-in sudoers keyword (see `man sudoers`, "Other
+    ///    special characters and reserved words"): in the user-spec
+    ///    position it means "every user on the system", not a literal
+    ///    username. `<username> ALL=(root) NOPASSWD: ...` with
+    ///    `username == "ALL"` would install
+    ///    `ALL ALL=(root) NOPASSWD: /usr/bin/pmset ...` -- a global
+    ///    NOPASSWD grant to every account on the machine, not a
+    ///    user-scoped one. This is the catastrophic case the brief for
+    ///    this file calls out by name.
+    ///  - `root` isn't a sudoers keyword and granting it this rule isn't a
+    ///    privilege escalation (root can already run anything). It's
+    ///    refused anyway as defense in depth: this installer only ever
+    ///    expects to run as the interactive GUI user, so a `username` of
+    ///    "root" reaching here would itself be a sign something upstream
+    ///    (an environment lookup, a future caller) already went wrong, and
+    ///    there's no legitimate reason to write a rule naming it.
+    private static let reservedUsernames: Set<String> = ["all", "root"]
+
     /// Whether `name` can be trusted as the subject of a sudoers rule line.
     ///
     /// Real macOS account names are restricted by Directory Services to a
@@ -142,11 +167,49 @@ public struct SudoersInstaller: Sendable {
     /// anything outside the safe set, per the brief for this file: a
     /// best-effort escape here is exactly the kind of "should be fine"
     /// reasoning that turns into a privilege-escalation hole.
+    ///
+    /// Passing the character allowlist below is necessary but not
+    /// sufficient -- two further things have to be checked, because the
+    /// allowlist only rules out *characters* sudoers gives special meaning
+    /// to at arbitrary positions, not meaning that attaches to a whole
+    /// token or to a token's first character:
+    ///
+    ///  1. **Reserved words.** The user-spec grammar (`man sudoers`, the
+    ///     `User_List`/"reserved words" sections) gives special meaning to
+    ///     a handful of *prefix* characters -- `!` (negation), `%`
+    ///     (group), `%#`/`#` (uid, "followed by one or more digits"), `+`
+    ///     (netgroup) -- and every one of them is already excluded by the
+    ///     character allowlist, so `%group`/`#uid`/`+netgroup` syntax
+    ///     can't be smuggled through no matter where in the string it
+    ///     appears. But `ALL` is different: it's a reserved *word*, not a
+    ///     prefixed form, and every one of its characters (`A`, `L`) is a
+    ///     plain letter that the allowlist happily accepts. See
+    ///     `reservedUsernames` above for why `ALL` and `root` are refused
+    ///     by name.
+    ///  2. **A leading character that isn't a letter.** The sudoers
+    ///     grammar itself gives no special meaning to a leading `-` in the
+    ///     user-spec position (verified against `man sudoers`: the only
+    ///     prefix-significant characters there are `!`, `%`, `%#`/`#`, and
+    ///     `+`, all already excluded above) -- so this isn't gated on a
+    ///     sudoers-syntax risk the way (1) is. It's here because real
+    ///     macOS account names always start with a letter, so requiring
+    ///     that here is a legitimate narrowing of the safe set to match
+    ///     what this function already claims to mirror, and it closes off
+    ///     a leading `-`/digit/`_`/`.` as pure defense in depth against
+    ///     `username` ever being passed as a bare argument to some other
+    ///     command-line tool in the future (a leading `-` being read as an
+    ///     option flag is a real, well-known bug class elsewhere in Unix
+    ///     tooling, even though nothing in *this* file does that today).
     static func isSafeUsername(_ name: String) -> Bool {
-        !name.isEmpty
-            && name.allSatisfy {
+        guard let first = name.first, first.isASCII, first.isLetter else { return false }
+        guard
+            name.allSatisfy({
                 $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" || $0 == ".")
-            }
+            })
+        else {
+            return false
+        }
+        return !reservedUsernames.contains(name.lowercased())
     }
 
     /// Installs the sudoers rule, prompting once for administrator
@@ -249,6 +312,22 @@ public struct LiveSudoersPrivilegedRunner: SudoersPrivilegedRunning {
             // parentheses. Anything else reaching this branch is a genuine
             // failure (bad command, missing binary, `visudo` rejecting the
             // rule, ...).
+            //
+            // This check is a string match against `osascript`'s CLI error
+            // text, not a structured, contractual API -- the numeric
+            // AppleEvent code is locale-stable (unlike the surrounding
+            // English error message, which `osascript` does not promise to
+            // keep byte-for-byte across OS versions), and shell exit codes
+            // are 0-255 so they can never collide with -128, which is what
+            // makes matching on "(-128)" safe today. But it is still
+            // fragile in the sense that it depends on `osascript` continuing
+            // to format this text the same way. If that ever breaks, the
+            // structured alternative is to run the AppleScript via
+            // `NSAppleScript` instead of shelling out to the `osascript`
+            // binary: its `executeAndReturnError` gives back an error
+            // dictionary with `NSAppleScript.errorNumber`, which is -128 on
+            // cancellation as a typed value rather than text to be parsed
+            // out of stderr.
             let stderr = String(data: stderrData, encoding: .utf8) ?? ""
             return stderr.contains("(-128)") ? .cancelled : .failed
         } catch {
