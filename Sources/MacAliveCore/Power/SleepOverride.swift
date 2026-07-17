@@ -231,7 +231,40 @@ public final class SleepOverride: @unchecked Sendable {
             guard _status != .off else { return true }
 
             guard pmset.run(enable: false) else {
-                _status = .failed
+                // The state model this branch used to get wrong: it always
+                // set `.failed`, even when `_status` arrived here as
+                // `.stranded` (recoverIfNeeded() found a previous run's
+                // marker and could not clear it) -- silently downgrading an
+                // honest "the Mac may not be able to sleep" to a status that
+                // reads as "sleep probably still works", the first chance
+                // Coordinator's poll loop got to retry. That is precisely
+                // the bug found on hardware: within one tick of every
+                // relaunch, a genuinely stranded Mac stopped being reported
+                // as one.
+                //
+                // The honest fix is not "don't downgrade an existing
+                // .stranded" -- it's a uniform rule that doesn't need to
+                // remember what `_status` was on the way in: whenever this
+                // call fails while the marker is still on disk, this
+                // process cannot vouch that the kernel's `disablesleep` bit
+                // is off, full stop. It does not matter whether that marker
+                // was written by this session's own `enable()` or inherited
+                // from a previous life via `recoverIfNeeded()` -- either
+                // way, a failed `disable()` leaves the same user-visible
+                // fact: the machine may refuse to sleep and this process
+                // could not clear it. `.stranded` is the status that says
+                // so; `.failed` (`"this session's own attempt didn't take;
+                // sleep probably still works"`) would be too reassuring.
+                //
+                // The one case that should still report `.failed`: the
+                // marker is ALREADY gone (e.g. `enable()`'s own
+                // vanished-marker branch already ran a confirmed, successful
+                // `pmset disablesleep 0` and only failed to rewrite the
+                // marker afterward). There, positive evidence already says
+                // the kernel is off, so a redundant disable() failing again
+                // is noise, not a stranding -- and there is no marker left
+                // for a future `recoverIfNeeded()` to act on regardless.
+                _status = fileSource.stateFileExists() ? .stranded : .failed
                 return false
             }
 

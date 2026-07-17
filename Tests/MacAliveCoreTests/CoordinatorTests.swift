@@ -1014,6 +1014,93 @@ struct CoordinatorTests {
         #expect(privileged.commands.isEmpty)
     }
 
+    // MARK: - Part D: the hardware bug (Task 4 stranded-fix)
+    //
+    // Reproduced on real hardware: enable lid-close protection, kill -9 the
+    // app (kernel disablesleep=1, marker file present), remove
+    // /etc/sudoers.d/macalive, relaunch. Expected: the menu warns the user
+    // their Mac cannot sleep. Actual (before this fix): the menu said
+    // "Awake — idle sleep blocked (lid must stay open)" with no warning at
+    // all, because Coordinator's very first tick() called
+    // sleepOverride.disable() (lid protection defaults off after relaunch),
+    // which retried pmset, failed (no sudoers), and silently overwrote
+    // `.stranded` with `.failed` -- a status the UI never checked.
+
+    @Test(
+        "the exact hardware scenario: marker present + pmset always failing survives launch AND the first tick as .stranded, with a status text that warns the user"
+    )
+    func hardwareScenarioStrandedSurvivesFirstTick() async {
+        let scanner = FakeScanner()
+        let pmset = FakeCoordinatorPMSetRunner()
+        pmset.enableSucceeds = false
+        pmset.disableSucceeds = false
+        // A previous run enabled the override and never got to clean up --
+        // exactly what `kill -9` leaves behind.
+        let fileSource = FakeCoordinatorOverrideFileSource(exists: true)
+        let sleepOverride = SleepOverride(pmset: pmset, fileSource: fileSource)
+        // /etc/sudoers.d/macalive was removed before relaunch.
+        let coordinator = Coordinator(
+            scanner: scanner, assertion: FakeAssertion(), sleepOverride: sleepOverride,
+            sudoersInstaller: fakeSudoersInstaller(ruleExists: false))
+        // Lid protection defaults off after every relaunch -- this is what
+        // lets the first tick() reach disable() instead of enable().
+        #expect(!coordinator.lidProtectionOn)
+        var pmsetCalls = pmset.callEvents.makeAsyncIterator()
+
+        await coordinator.launch(interval: .milliseconds(1))
+
+        #expect(
+            coordinator.overrideStatus == .stranded,
+            "recovery itself must report stranded when it cannot clear the marker")
+
+        // Let recovery's own call (already consumed above via launch()'s
+        // synchronous recoverIfNeeded()) and the poll loop's first real
+        // tick's disable() retry both actually happen before asserting
+        // anything about the aftermath.
+        let firstCall = await pmsetCalls.next()
+        #expect(firstCall == false, "recovery's own disable must be the first call")
+        let secondCall = await pmsetCalls.next()
+        #expect(secondCall == false, "the first tick's disable() retry, since lid protection is off")
+
+        #expect(
+            coordinator.overrideStatus == .stranded,
+            "a failed retry inside tick() must not overwrite .stranded with .failed -- this is the exact bug found on hardware")
+
+        let text = coordinator.decision.statusText(overrideStatus: coordinator.overrideStatus)
+        #expect(
+            text.contains("may be unable to sleep"),
+            "the menu must warn the user outright, not silently show an idle/lid-open status: got \"\(text)\"")
+
+        await coordinator.stop()
+    }
+
+    @Test("once pmset starts succeeding again (sudoers restored), a stranded override heals: status returns to .off and the marker is removed")
+    func strandedOverrideHealsOncePmsetSucceedsAgain() async {
+        let pmset = FakeCoordinatorPMSetRunner()
+        pmset.disableSucceeds = false
+        let fileSource = FakeCoordinatorOverrideFileSource(exists: true)
+        let sleepOverride = SleepOverride(pmset: pmset, fileSource: fileSource)
+        let coordinator = Coordinator(
+            scanner: FakeScanner(), assertion: FakeAssertion(), sleepOverride: sleepOverride,
+            sudoersInstaller: fakeSudoersInstaller(ruleExists: false))
+
+        // A long interval keeps the poll loop from racing this test's own
+        // manual tick() call below, mirroring
+        // launchSurfacesFailedRecoveryImmediately's technique above.
+        await coordinator.launch(interval: .seconds(60))
+        #expect(coordinator.overrideStatus == .stranded)
+        #expect(fileSource.exists)
+
+        // The user reinstalled the sudoers rule; pmset can now succeed.
+        pmset.disableSucceeds = true
+        await coordinator.tick()
+
+        #expect(coordinator.overrideStatus == .off, "must heal once the underlying problem clears")
+        #expect(!fileSource.exists, "the marker must be cleared once the kernel is confirmed off")
+
+        await coordinator.stop()
+    }
+
     @Test("refreshSudoersInstalled() re-reads isInstalled() on demand, not on a poll")
     func refreshSudoersInstalledRereadsFileSource() async {
         let fileSource = FakeCoordinatorSudoersFileSource(ruleExists: false)

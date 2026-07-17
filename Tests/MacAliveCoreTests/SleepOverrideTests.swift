@@ -205,7 +205,11 @@ struct SleepOverrideTests {
 
     // The one bullet the whole file exists to guarantee: losing this marker
     // on a failed disable is exactly how a Mac would get stranded, because
-    // the next launch would have no evidence to recover from.
+    // the next launch would have no evidence to recover from. Status is
+    // `.stranded`, not `.failed`: the override was genuinely `.on` and this
+    // process just failed to confirm the kernel is off, which is precisely
+    // what `.stranded` exists to say honestly -- see the state-model comment
+    // on `disable()` itself.
     @Test("the disable command failing does NOT delete the state file")
     func disableFailureKeepsStateFile() {
         let log = EventLog()
@@ -216,7 +220,7 @@ struct SleepOverrideTests {
         #expect(!override.disable())
 
         #expect(fileSource.exists, "losing the marker here is how a Mac gets stranded")
-        #expect(override.status == .failed)
+        #expect(override.status == .stranded)
     }
 
     @Test("release() is a synchronous alias for disable(), safe to call from a terminate/signal handler")
@@ -232,7 +236,7 @@ struct SleepOverrideTests {
     }
 
     // Regression: a naive `guard status == .on` in disable() treats a
-    // previous *failed* disable (status == .failed) the same as "already
+    // previous *failed* disable (status == .stranded) the same as "already
     // off", short-circuiting a retry and reporting success without ever
     // calling pmset again or touching the still-present marker -- silently
     // claiming the override is off when it may well still be on.
@@ -243,7 +247,7 @@ struct SleepOverrideTests {
         #expect(override.enable())
         pmset.disableSucceeds = false
         #expect(!override.disable())
-        #expect(override.status == .failed)
+        #expect(override.status == .stranded)
 
         pmset.disableSucceeds = true
         #expect(override.disable())
@@ -440,5 +444,33 @@ struct SleepOverrideTests {
 
         #expect(!fileSource.exists)
         #expect(override.status == .off)
+    }
+
+    // THE HARDWARE BUG: recoverIfNeeded() correctly reports .stranded when
+    // its own recovery attempt fails (see recoveryFailureReportsStrandedStatus
+    // above). But on real hardware, Coordinator's very first tick() calls
+    // disable() again right after launch (lid protection defaults off) --
+    // and disable()'s failure path used to set `_status = .failed`
+    // unconditionally, silently overwriting the honest `.stranded` with a
+    // status that reads as "sleep probably still works". Within ~5 seconds
+    // of every relaunch the stranded signal was gone for good, even though
+    // the kernel's disablesleep bit was still 1. A retry that fails again
+    // must not un-report a real problem.
+    @Test("a failed disable() retry must not silently downgrade an existing .stranded status back to .failed")
+    func failedRetryDoesNotDowngradeStrandedStatus() {
+        let log = EventLog()
+        let (override, pmset, fileSource) = makeOverride(log: log)
+        fileSource.exists = true
+        pmset.disableSucceeds = false
+        override.recoverIfNeeded()
+        #expect(override.status == .stranded)
+
+        // Coordinator's first tick(), sudoers still missing on disk.
+        #expect(!override.disable())
+
+        #expect(
+            override.status == .stranded,
+            "a failed retry must not downgrade .stranded to .failed -- that is exactly how the Mac stopped being reported as stranded on real hardware")
+        #expect(fileSource.exists)
     }
 }
