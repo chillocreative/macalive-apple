@@ -113,6 +113,12 @@ public final class Coordinator: ObservableObject {
     /// therefore the poll loop that could call `enable()` -- ever begins.
     public func launch(interval: Duration = .seconds(5)) async {
         sleepOverride.recoverIfNeeded()
+        // Read back immediately rather than waiting for the first tick's
+        // own apply() to do it: a failed recovery means the Mac may
+        // already be unable to sleep, right now, and the UI must not go on
+        // showing a stale `.off` for however long it takes the poll's
+        // first iteration to run (up to `interval`, 5s in production).
+        overrideStatus = sleepOverride.status
         await start(interval: interval)
     }
 
@@ -136,6 +142,29 @@ public final class Coordinator: ObservableObject {
             }
         }
         await previous?.value
+    }
+
+    /// Cancels the poll loop without waiting for an in-flight `tick()` to
+    /// finish -- unlike `stop()`, which awaits it (see `stop()`'s own doc
+    /// comment for why that await matters there). Exists for
+    /// `AppDelegate.applicationWillTerminate`, an ordinary (non-`async`)
+    /// `NSApplicationDelegate` method that cannot safely await a
+    /// MainActor `Task` itself: blocking that call synchronously while
+    /// already on the MainActor would deadlock, since the awaited work
+    /// needs this same actor free to run.
+    ///
+    /// Calling this immediately before `sleepOverride.release()` is what
+    /// keeps a stray `tick()` from calling `enable()` again right after
+    /// `release()` just turned the override off: once cancelled, the poll
+    /// loop will not schedule another `tick()`. This does not fully close
+    /// the race -- a `tick()` already past its decision check when this
+    /// runs is not preempted and can still complete its own `enable()`
+    /// call afterward -- but the marker-first ordering in `enable()`
+    /// keeps that recoverable rather than catastrophic, and this at least
+    /// closes the window for every *subsequent* tick.
+    public func cancelPoll() {
+        pollTask?.cancel()
+        pollTask = nil
     }
 
     public func stop() async {
@@ -223,10 +252,10 @@ public final class Coordinator: ObservableObject {
         async let scannedAgents = Task.detached(priority: .utility) { scanner.scan() }.value
         async let scannedSessions = Task.detached(priority: .utility) { sessionScanner.scan() }
             .value
-        apply(agents: await scannedAgents, sessions: await scannedSessions)
+        await apply(agents: await scannedAgents, sessions: await scannedSessions)
     }
 
-    private func apply(agents: [DetectedAgent], sessions: [ClaudeSession]) {
+    private func apply(agents: [DetectedAgent], sessions: [ClaudeSession]) async {
         self.agents = agents
         self.sessions = Self.recentSessions(sessions)
         decision = SleepPolicy.decide(
@@ -251,10 +280,33 @@ public final class Coordinator: ObservableObject {
         // actually invokes `pmset` if this instance still believes it's on
         // from an earlier tick -- e.g. the rule was removed out from under
         // an already-enabled override.
+        //
+        // Both branches run the actual call off the MainActor: `enable()`/
+        // `disable()` bottom out in `LivePMSetRunner.run()`, which spawns
+        // `sudo` and blocks on `waitUntilExit()` -- exactly the blocking
+        // work `scanner.scan()`/`sessionScanner.scan()` above are already
+        // kept off this actor for. `sleepOverride` is `@unchecked Sendable`
+        // by its own design (see its class doc comment), so capturing it in
+        // a detached task is legitimate, not a workaround.
+        let sleepOverride = self.sleepOverride
         if decision.holdsOverride {
-            _ = sleepOverride.enable()
+            // Deliberately asymmetric with `disable()` below: once
+            // `enable()` has already failed this session (`.failed`),
+            // retrying it every 5s forever would repeat the identical
+            // blocking spawn with nothing having changed -- see Finding 3.
+            // This does not apply to `.stranded`, which is never produced
+            // by this session's own failed `enable()` call and represents
+            // a DIFFERENT situation this method should still try to fix
+            // (a previous run's leftover state) -- nor does it apply to
+            // `disable()`, which must keep retrying so a `.stranded`
+            // override left by a failed `recoverIfNeeded()` can still heal
+            // itself once the underlying problem (e.g. a missing sudoers
+            // rule) is fixed, without requiring a relaunch.
+            if sleepOverride.status != .failed {
+                _ = await Task.detached(priority: .utility) { sleepOverride.enable() }.value
+            }
         } else {
-            sleepOverride.disable()
+            _ = await Task.detached(priority: .utility) { sleepOverride.disable() }.value
         }
         // Read back the override's own bookkeeping rather than trusting
         // holdsOverride alone -- if enable() failed, `status` is `.failed`,

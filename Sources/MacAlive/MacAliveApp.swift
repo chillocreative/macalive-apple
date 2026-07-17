@@ -35,12 +35,19 @@ private struct MenuBarLabel: View {
     @ObservedObject var coordinator: Coordinator
 
     var body: some View {
-        Image(systemName: coordinator.decision.symbolName)
+        Image(systemName: coordinator.decision.symbolName(overrideStatus: coordinator.overrideStatus))
     }
 }
 
 extension SleepDecision {
-    var symbolName: String {
-        self == .idle ? "cup.and.saucer" : "cup.and.saucer.fill"
+    /// `.stranded` overrides whatever this decision would otherwise show,
+    /// for the same reason `MenuBarView`'s `statusText(overrideStatus:)`
+    /// checks it first and unconditionally -- see that doc comment and
+    /// `SleepOverrideStatus.stranded`'s own for why this can't wait for
+    /// `decision` to happen to be one that already looks at override
+    /// status.
+    func symbolName(overrideStatus: SleepOverrideStatus) -> String {
+        guard overrideStatus != .stranded else { return "exclamationmark.triangle.fill" }
+        return self == .idle ? "cup.and.saucer" : "cup.and.saucer.fill"
     }
 }

@@ -828,6 +828,88 @@ struct CoordinatorTests {
         #expect(!fileSource.exists, "recovery must have cleared the stranded marker")
     }
 
+    // Finding 2: a failed recoverIfNeeded() used to leave `overrideStatus`
+    // at its untouched initial `.off`, so a stranded Mac (marker present at
+    // launch, but this run also couldn't clear the kernel state) reported
+    // no problem at all -- and would keep saying so until the poll's first
+    // tick happened to run apply(), up to 5s later in production. This
+    // checks the fix is visible the instant launch() returns, before any
+    // tick has had a chance to run.
+    @Test("launch() surfaces a failed recovery in overrideStatus immediately, without waiting for the first tick")
+    func launchSurfacesFailedRecoveryImmediately() async {
+        let pmset = FakeCoordinatorPMSetRunner()
+        pmset.disableSucceeds = false
+        let fileSource = FakeCoordinatorOverrideFileSource(exists: true)
+        let sleepOverride = SleepOverride(pmset: pmset, fileSource: fileSource)
+        let coordinator = Coordinator(
+            scanner: FakeScanner(), assertion: FakeAssertion(), sleepOverride: sleepOverride,
+            sudoersInstaller: fakeSudoersInstaller())
+
+        // A long interval keeps the poll loop from getting a chance to run
+        // a tick during this test, isolating launch()'s own immediate
+        // read-back from apply()'s (already-tested) one.
+        await coordinator.launch(interval: .seconds(60))
+
+        #expect(coordinator.overrideStatus == .stranded)
+        #expect(fileSource.exists, "the marker must survive an unrecovered stranding")
+
+        await coordinator.stop()
+    }
+
+    // Finding 3: once enable() has failed, retrying it every tick would
+    // repeat the identical blocking sudo spawn every 5s forever with
+    // nothing having changed. tick() must not keep re-invoking pmset for a
+    // known-failed enable while the decision and override status are both
+    // unchanged.
+    @Test("does not retry a known-failed enable() on every tick")
+    func doesNotRetryAKnownFailedEnableOnEveryTick() async {
+        let scanner = FakeScanner()
+        let pmset = FakeCoordinatorPMSetRunner()
+        pmset.enableSucceeds = false
+        let sleepOverride = SleepOverride(pmset: pmset, fileSource: FakeCoordinatorOverrideFileSource())
+        let sudoersInstaller = SudoersInstaller(
+            username: "alice", privileged: FakeCoordinatorSudoersPrivilegedRunner(),
+            fileSource: FakeCoordinatorSudoersFileSource(ruleExists: true))
+        let coordinator = Coordinator(
+            scanner: scanner, assertion: FakeAssertion(),
+            sleepOverride: sleepOverride, sudoersInstaller: sudoersInstaller)
+        scanner.agents = [agent(101)]
+        coordinator.lidProtectionOn = true
+
+        await coordinator.tick()
+        #expect(pmset.calls == [true])
+        #expect(coordinator.overrideStatus == .failed)
+
+        await coordinator.tick()
+        await coordinator.tick()
+
+        #expect(pmset.calls == [true], "a known-failed enable must not be retried every tick")
+    }
+
+    // Finding 4: applicationWillTerminate released the override but never
+    // stopped the poll, so an in-flight tick() could call enable() again
+    // right after release() turned it off. The fix is cancelPoll(): a
+    // synchronous (non-async) way to halt the loop, since
+    // applicationWillTerminate cannot await a MainActor Task without
+    // risking deadlock. This proves it actually halts the loop, and that
+    // it does so without needing to be awaited.
+    @Test("cancelPoll() halts the loop synchronously, without needing to be awaited")
+    func cancelPollHaltsTheLoopWithoutAwaiting() async throws {
+        let scanner = FakeScanner()
+        let coordinator = Coordinator(
+            scanner: scanner, assertion: FakeAssertion(),
+            sleepOverride: fakeSleepOverride(), sudoersInstaller: fakeSudoersInstaller())
+        var scans = scanner.scans.makeAsyncIterator()
+        await coordinator.start(interval: .milliseconds(1))
+        _ = await scans.next()
+
+        coordinator.cancelPoll()  // deliberately not awaited -- see this test's own doc comment
+        let countAtCancel = scanner.scanCount
+
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(scanner.scanCount == countAtCancel, "the loop must not schedule another tick after cancelPoll()")
+    }
+
     // MARK: - Part C: the lid-protection toggle and its install flow
 
     @Test("setLidProtectionOn(true) turns protection on directly when sudoers is already installed")

@@ -27,7 +27,7 @@ struct MenuBarView: View {
             // to avoid.
             Label(
                 coordinator.decision.statusText(overrideStatus: coordinator.overrideStatus),
-                systemImage: coordinator.decision.symbolName
+                systemImage: coordinator.decision.symbolName(overrideStatus: coordinator.overrideStatus)
             )
             .font(.subheadline)
             .foregroundStyle(coordinator.decision == .idle ? .secondary : .primary)
@@ -130,17 +130,29 @@ extension SleepDecision {
     /// that says nothing about whether the privileged `pmset` command
     /// underneath it actually succeeded; only `overrideStatus` knows that.
     func statusText(overrideStatus: SleepOverrideStatus) -> String {
+        // Checked before the switch below, unconditionally: `.stranded`
+        // means launch-time recovery already found (and failed to clear) a
+        // previous run's leftover kernel state -- true regardless of
+        // whatever THIS session's `decision` currently is. A Mac that
+        // cannot sleep because of us, while this label says "Idle" or
+        // anything else that implies nothing is wrong, is exactly the
+        // dishonesty this app exists to avoid -- see
+        // `SleepOverrideStatus.stranded`'s own doc comment.
+        guard overrideStatus != .stranded else {
+            return
+                "Mac may be unable to sleep — a lid-close override from a previous run could not be cleared. Reboot to force sleep, or reinstall the sudoers rule and relaunch MacAlive."
+        }
         switch self {
         case .idle:
-            "Idle — no agents detected"
+            return "Idle — no agents detected"
         case .assertionOnly:
-            "Awake — idle sleep blocked (lid must stay open)"
+            return "Awake — idle sleep blocked (lid must stay open)"
         case .assertionPlusOverride:
-            overrideStatus == .on
+            return overrideStatus == .on
                 ? "Awake — idle sleep blocked, lid close overridden"
                 : "Awake — idle sleep blocked; lid-close override failed (lid must stay open)"
         case .needsSudoers:
-            "Awake — idle sleep blocked; lid protection needs setup"
+            return "Awake — idle sleep blocked; lid protection needs setup"
         }
     }
 }

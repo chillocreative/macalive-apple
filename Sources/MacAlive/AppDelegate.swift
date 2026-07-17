@@ -49,7 +49,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// The normal-quit path (menu Quit, Dock quit, `osascript ... quit`, a
     /// session logout). Ordinary app code, not a signal handler -- safe to
     /// call `release()` directly and synchronously here.
+    ///
+    /// Cancels the poll BEFORE releasing: without this, a `tick()` already
+    /// in flight on the poll loop could call `enable()` again right after
+    /// `release()` just turned the override off, re-enabling it with
+    /// nothing left running afterward to ever release it again. This
+    /// method can't instead be `await coordinator.stop()` -- there is no
+    /// async `NSApplicationDelegate.applicationWillTerminate`, and blocking
+    /// synchronously here for a MainActor `Task` to finish would deadlock
+    /// this same actor. `coordinator.cancelPoll()` is the synchronous,
+    /// non-awaited alternative built for exactly this call site -- see its
+    /// own doc comment for the (narrower, but real) guarantee it actually
+    /// gives.
     func applicationWillTerminate(_ notification: Notification) {
+        coordinator.cancelPoll()
         sleepOverride.release()
     }
 

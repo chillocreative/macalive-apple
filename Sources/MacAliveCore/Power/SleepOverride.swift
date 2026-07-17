@@ -42,6 +42,24 @@ public enum SleepOverrideStatus: Equatable {
     /// kernel's actual state is now, this process's own bookkeeping can no
     /// longer vouch for it -- callers must not read this as `.on`.
     case failed
+    /// `recoverIfNeeded()` found a previous run's marker on disk -- proof
+    /// that run enabled the override and never got to clean up -- and
+    /// could not clear the kernel's `disablesleep` state either (e.g. the
+    /// sudoers rule was removed between runs). This is deliberately a
+    /// different case from `.failed`: `.failed` means THIS session's own
+    /// enable()/disable() attempt didn't take, with no particular reason
+    /// to think the kernel disagrees with what this process currently
+    /// wants. `.stranded` means the kernel may ALREADY be refusing to
+    /// sleep this instant, independent of whatever the current `decision`
+    /// says, and this process could not fix it -- the one situation this
+    /// whole file exists to make loud rather than silent. The marker is
+    /// deliberately kept (`recoverIfNeeded()`'s own next run, and every
+    /// `disable()` call this process makes meanwhile, will keep retrying
+    /// it -- see `disable()`'s guard, which `.stranded` is written to
+    /// avoid short-circuiting). The UI must surface this unconditionally,
+    /// not only when the current decision happens to want the override
+    /// held.
+    case stranded
 }
 
 /// Enables and disables `pmset -a disablesleep`, the only mechanism that
@@ -113,10 +131,22 @@ public final class SleepOverride: @unchecked Sendable {
     public func recoverIfNeeded() {
         lock.withLock {
             guard fileSource.stateFileExists() else { return }
-            // If the disable command itself fails, leave the marker in place
-            // on purpose: this must not silently forget. The NEXT launch's
-            // recovery will see the same marker and try again.
-            guard pmset.run(enable: false) else { return }
+            guard pmset.run(enable: false) else {
+                // The Mac may already be unable to sleep, right now, with
+                // this the only launch left to have known that. Silently
+                // leaving `_status` at its untouched initial `.off` here
+                // would make a confident-looking but false claim that
+                // nothing is wrong -- `.stranded` is what lets a caller
+                // (Coordinator, then the UI) tell the difference. Leave the
+                // marker in place on purpose: this must not silently
+                // forget. The NEXT launch's recovery will see the same
+                // marker and try again -- and so will every `disable()`
+                // call this process makes meanwhile, since `.stranded`,
+                // like `.failed`, is not `.off` and so cannot trip
+                // `disable()`'s own early-return guard.
+                _status = .stranded
+                return
+            }
             _ = fileSource.removeStateFile()
         }
     }
@@ -134,11 +164,31 @@ public final class SleepOverride: @unchecked Sendable {
                 // silently trusting `_status` here would mean the next
                 // launch's `recoverIfNeeded()` finds nothing and never
                 // fires -- exactly how a Mac stays stranded forever. Re-
-                // assert the marker is still there and restore it if not;
-                // the return value below is unaffected either way, since
-                // the kernel override was never touched by this branch.
+                // assert the marker is still there and restore it if not.
                 if !fileSource.stateFileExists() {
-                    _ = fileSource.writeStateFile()
+                    guard fileSource.writeStateFile() else {
+                        // A marker we cannot write means the override must
+                        // not be held -- the same principle the main path
+                        // below already enforces structurally. Unlike that
+                        // path, the kernel is already on here, so "not
+                        // held" must be made true rather than merely
+                        // assumed: turn it off.
+                        if pmset.run(enable: false) {
+                            _status = .failed
+                        } else {
+                            // Both the marker rewrite AND turning the
+                            // kernel off just failed: it very likely still
+                            // has disablesleep=1, there is nothing on disk
+                            // for the next launch to recover from, and we
+                            // cannot even leave a note. This is the single
+                            // worst state this file exists to avoid --
+                            // `.stranded` says so honestly instead of the
+                            // `.failed` this branch used to return with the
+                            // kernel silently left on.
+                            _status = .stranded
+                        }
+                        return false
+                    }
                 }
                 return true
             }

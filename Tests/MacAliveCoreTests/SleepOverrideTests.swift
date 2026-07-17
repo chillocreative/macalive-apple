@@ -352,6 +352,93 @@ struct SleepOverrideTests {
         case .on: #expect(fileSource.exists)
         case .off: #expect(!fileSource.exists)
         case .failed: Issue.record("no failure was ever injected in this test")
+        case .stranded: Issue.record("no failure was ever injected in this test")
         }
+    }
+
+    // Finding 1: enable()'s "already on" branch used to discard
+    // writeStateFile()'s result and return `true` with `_status` still
+    // `.on` -- if the marker vanished AND the rewrite failed (disk full,
+    // Application Support removed/replaced), the process would keep
+    // believing disablesleep is on with no marker on disk, which is
+    // exactly the one scenario recoverIfNeeded() cannot recover from. The
+    // fix must not stay on: it must turn the kernel state off and report
+    // failure honestly.
+    @Test("enable() turns the kernel override off, and reports failure, if a vanished marker cannot be rewritten")
+    func enableTurnsOffWhenVanishedMarkerRewriteFails() {
+        let log = EventLog()
+        let (override, _, fileSource) = makeOverride(log: log)
+        #expect(override.enable())
+        fileSource.exists = false
+        fileSource.writeSucceeds = false
+
+        #expect(!override.enable())
+
+        #expect(
+            log.events == [
+                "write state file", "pmset enable",
+                "write state file",  // the failed rewrite attempt
+                "pmset disable",  // must not be left on with no marker
+            ])
+        #expect(override.status == .failed)
+    }
+
+    // The double-failure case: the rewrite fails AND turning the kernel off
+    // ALSO fails. The kernel very likely still has disablesleep=1, there is
+    // no marker on disk for the next launch to recover from, and this
+    // process cannot even leave a note -- the single worst state this file
+    // exists to avoid, and `.failed` alone (a status that pairs with "sleep
+    // probably still works fine") would not tell a caller that.
+    @Test("enable() reports .stranded when both the marker rewrite and turning the kernel off fail")
+    func enableReportsStrandedWhenBothMarkerRewriteAndPmsetOffFail() {
+        let log = EventLog()
+        let (override, pmset, fileSource) = makeOverride(log: log)
+        #expect(override.enable())
+        fileSource.exists = false
+        fileSource.writeSucceeds = false
+        pmset.disableSucceeds = false
+
+        #expect(!override.enable())
+
+        #expect(override.status == .stranded)
+    }
+
+    // Finding 2: recoverIfNeeded() used to leave `_status` at its untouched
+    // initial `.off` when its own pmset call failed, silently claiming
+    // nothing was wrong. It must report the failure so a caller
+    // (Coordinator, then the UI) can tell the Mac may already be stranded.
+    @Test("recoverIfNeeded() reports .stranded when its own disable command fails")
+    func recoveryFailureReportsStrandedStatus() {
+        let log = EventLog()
+        let (override, pmset, fileSource) = makeOverride(log: log)
+        fileSource.exists = true
+        pmset.disableSucceeds = false
+
+        override.recoverIfNeeded()
+
+        #expect(override.status == .stranded)
+        #expect(fileSource.exists, "the marker must survive an unrecovered stranding")
+    }
+
+    // The other half of Finding 2: with status now honestly `.stranded`
+    // (not the old, silently-wrong `.off`), disable()'s own early-return
+    // guard (`_status != .off`) must not short-circuit -- a later
+    // disable() call (e.g. from Coordinator's tick() once the underlying
+    // problem is fixed) must still retry pmset rather than trusting a
+    // status that was never actually `.off`.
+    @Test("disable() retries pmset after a failed recovery, instead of trusting the old (silently wrong) .off")
+    func disableRetriesAfterAFailedRecovery() {
+        let log = EventLog()
+        let (override, pmset, fileSource) = makeOverride(log: log)
+        fileSource.exists = true
+        pmset.disableSucceeds = false
+        override.recoverIfNeeded()
+        #expect(override.status == .stranded)
+
+        pmset.disableSucceeds = true
+        #expect(override.disable())
+
+        #expect(!fileSource.exists)
+        #expect(override.status == .off)
     }
 }
