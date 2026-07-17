@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import Testing
 
@@ -361,6 +362,41 @@ struct SettingsViewModelUninstallSafetyTests {
 
         #expect(outcome == .failed)
         #expect(coordinator.sudoersInstalled, "a failed removal must not claim the rule is gone")
+    }
+
+    // A SettingsView observes ONLY `viewModel`, never `coordinator` directly
+    // -- there's no reason it should have to. `canUninstall`/`sudoersInstalled`
+    // read straight through to `coordinator`'s own state rather than a
+    // cached copy, so without forwarding its objectWillChange, a change to
+    // `coordinator.overrideStatus` that happens while Settings is already
+    // open (e.g. the poll loop turning the override on) would never trigger
+    // a re-render -- the Uninstall button could visually look stale. The
+    // underlying safety check inside `uninstall()` is unaffected (it reads
+    // `coordinator.overrideStatus` fresh, not through any view state), but a
+    // stale render is still the exact class of bug this project has shipped
+    // twice already.
+    @Test("SettingsViewModel republishes when the Coordinator's own state changes on its own, so Settings never renders stale safety state")
+    func republishesOnCoordinatorChange() async {
+        let scanner = FakeSettingsScanner()
+        scanner.agents = [agent(101)]
+        let sudoersFileSource = FakeSettingsSudoersFileSource(ruleExists: true)
+        let coordinator = makeCoordinator(scanner: scanner, sudoersFileSource: sudoersFileSource)
+        let viewModel = SettingsViewModel(
+            coordinator: coordinator,
+            rulesStore: AgentRulesStore(source: FakeSettingsAgentRulesFileSource()),
+            launchAtLoginManager: FakeSettingsLaunchAtLoginManager(state: .disabled))
+        #expect(viewModel.canUninstall)
+        var fired = false
+        let cancellable = viewModel.objectWillChange.sink { fired = true }
+
+        // Nothing on `viewModel` itself is touched here -- only `coordinator`,
+        // independently, exactly as the poll loop would.
+        coordinator.lidProtectionOn = true
+        await coordinator.tick()
+        #expect(!viewModel.canUninstall, "the override really did just turn on")
+
+        #expect(fired, "SettingsViewModel must republish so a view observing only it still re-renders")
+        cancellable.cancel()
     }
 
     @Test("canUninstall reflects the same safety rule used by uninstall() itself")

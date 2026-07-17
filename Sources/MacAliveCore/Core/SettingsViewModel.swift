@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 
 /// The testable logic behind the Settings window (Task 5c). `SettingsView`
@@ -43,6 +44,10 @@ public final class SettingsViewModel: ObservableObject {
     @Published public private(set) var launchAtLoginState: LaunchAtLoginState = .disabled
     @Published public private(set) var launchAtLoginError: String?
 
+    /// Keeps the `objectWillChange` forwarding subscription below alive for
+    /// this instance's lifetime.
+    private var cancellables: Set<AnyCancellable> = []
+
     public init(
         coordinator: Coordinator,
         sudoersInstaller: SudoersInstaller = SudoersInstaller(),
@@ -58,6 +63,24 @@ public final class SettingsViewModel: ObservableObject {
         // own contract (see `LiveLaunchAtLoginManager`'s doc comment), and this
         // must not weaken that by calling register() here.
         refreshLaunchAtLoginState()
+
+        // `canUninstall`/`sudoersInstalled` read straight through to
+        // `coordinator`'s own `@Published` properties rather than caching a
+        // copy -- deliberately, so they're never stale relative to it. But a
+        // `SettingsView` that only observes THIS object (not `coordinator`
+        // separately -- there's no reason it should have to) would then only
+        // re-render when one of ITS OWN `@Published` properties changed, not
+        // when `coordinator.overrideStatus` changes on its own (e.g. the poll
+        // loop turning the override on while Settings is already open). That
+        // is a stale-UI bug, the exact class this project has already
+        // shipped twice (see this file's header comment) -- forwarding
+        // `coordinator`'s own `objectWillChange` here is what closes it. The
+        // safety guard inside `uninstall()` re-checks `canUninstall` fresh
+        // regardless of any of this, so this fix is about correct rendering,
+        // not about safety that was ever actually missing.
+        coordinator.objectWillChange
+            .sink { [weak self] in self?.objectWillChange.send() }
+            .store(in: &cancellables)
     }
 
     // MARK: - Part B: sudoers install / uninstall
