@@ -40,12 +40,19 @@ extension LaunchAtLoginState {
     /// no caption at all -- visually identical to the user having simply
     /// chosen off, even though `LaunchAtLoginState`'s own doc comment says
     /// the two are deliberately different values: `.disabled` means "the
-    /// user chose off," `.unavailable` means "something is wrong" (or, per
-    /// that same doc comment, that this is a dev build launched from
-    /// `.build/...` rather than an installed `/Applications` bundle). A
-    /// plain off toggle there silently misreports a real problem -- or an
-    /// expected dev-build limitation -- as the user's own unremarkable
-    /// choice.
+    /// user chose off," `.unavailable` means the OS could not resolve the
+    /// service at all. A plain off toggle there silently misreports that as
+    /// the user's own unremarkable choice, so the caption stays.
+    ///
+    /// Its wording, though, is deliberately thin on cause. `.unavailable` is
+    /// `SMAppService.Status.notFound`, which proves only that the service
+    /// cannot be resolved right now. It is NOT a report of a failed
+    /// registration -- so this must not say one was attempted -- and the
+    /// earlier text's "expected from a dev build" story was refuted on
+    /// hardware: `register()` from a `.build` bundle succeeded and put a real
+    /// login item on the machine. All that is honestly known here is the
+    /// negative fact, so that is all this claims; the `/Applications` hint is
+    /// hedged because it is a possibility, not a diagnosis.
     public var loginItemCaption: String? {
         switch self {
         case .enabled, .disabled:
@@ -54,7 +61,7 @@ extension LaunchAtLoginState {
             return "Needs approval in System Settings > General > Login Items."
         case .unavailable:
             return
-                "MacAlive could not register as a login item. This is expected when running from a dev build (swift run/swift test) rather than an installed app in /Applications; if you're seeing this from an installed build, something is wrong."
+                "macOS can't find a login-item registration for MacAlive — which is not the same as you turning it off. Turning this on will try to create one; if it doesn't stick, MacAlive may need to be in /Applications."
         }
     }
 }

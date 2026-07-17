@@ -63,6 +63,32 @@ struct LaunchAtLoginStateCaptionTests {
         #expect(caption?.isEmpty == false)
         #expect(caption != LaunchAtLoginState.requiresApproval.loginItemCaption)
     }
+
+    // Found on hardware, not by the suite: the caption above satisfied every
+    // assertion in `unavailableExplains` while making two claims that are not
+    // true. `.unavailable` is `SMAppService.Status.notFound`, which says only
+    // that the service cannot be resolved right now -- it is not a report that
+    // a registration was attempted and failed. Nothing had tried. And the
+    // caption's own explanation for the state ("expected when running from a
+    // dev build") was empirically refuted: `register()` from this very
+    // `.build` bundle succeeded when the toggle was clicked, putting a real
+    // login item on the user's machine.
+    //
+    // The mapping in `LaunchAtLogin.swift` is correct; the text is what lied.
+    // These two assertions are the ones with teeth -- `unavailableExplains`
+    // passed throughout.
+    @Test(".unavailable does not assert a registration attempt that never happened")
+    func unavailableDoesNotInventAFailedAttempt() {
+        let caption = LaunchAtLoginState.unavailable.loginItemCaption ?? ""
+        #expect(!caption.localizedCaseInsensitiveContains("could not register"))
+        #expect(!caption.localizedCaseInsensitiveContains("failed to register"))
+    }
+
+    @Test(".unavailable does not explain itself with the refuted dev-build story")
+    func unavailableDoesNotBlameTheDevBuild() {
+        let caption = LaunchAtLoginState.unavailable.loginItemCaption ?? ""
+        #expect(!caption.localizedCaseInsensitiveContains("expected"))
+    }
 }
 
 @Suite("SleepOverrideStatus uninstall refusal text")
