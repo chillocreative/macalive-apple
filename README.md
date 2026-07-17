@@ -63,11 +63,57 @@ sudo -n whoami                             # still demands a password
 
 Every other `pmset` subcommand, and every other binary, is untouched — the grant is one command with one argument, not "pmset" and not "root".
 
-Remove it with Settings → Uninstall, or `sudo rm /etc/sudoers.d/macalive`.
+Removing it has an ordering hazard that costs you a reboot if you get it wrong — see [Uninstall](#uninstall).
 
 **Crash safety.** A marker file is written *before* the flag is set and deleted only *after* a confirmed-successful clear, so a `kill -9` can't leave your Mac permanently unable to sleep — the next launch sees the marker and recovers. If recovery ever fails, the app says so in the menu with a warning icon rather than reporting a comfortable lie. Verified by actually killing it.
 
 **Uninstall refuses while protection is on.** Removing the sudoers rule would remove the only means of turning the flag back off — stranding the Mac awake until a reboot. Settings greys the button and explains why.
+
+## Uninstall
+
+**Order matters, and getting it wrong costs you a reboot.** `/etc/sudoers.d/macalive` is the only thing that can run `pmset -a disablesleep 0` without a password. Remove it while the flag is still set and nothing can clear it — not the app, not a relaunch's recovery, not you without an admin password — and your Mac cannot sleep at all (lid close, Apple menu, critical battery, nothing) until you reboot. **Clear the flag first, remove the rule second.**
+
+```bash
+./Scripts/uninstall.sh                  # keeps agents.json
+./Scripts/uninstall.sh --purge-config   # removes it too
+./Scripts/uninstall.sh --dry-run        # show the plan, change nothing
+```
+
+The script quits MacAlive with SIGTERM — which is what triggers the app's own cleanup — then clears `SleepDisabled` *through the rule while the rule still exists*, verifies it reads 0, and only then removes the rule, the marker, and the bundle. If it cannot get the flag to 0 it removes **nothing** and tells you why. It never force-kills the app: `SIGKILL` skips the cleanup and causes the exact stranding the script exists to prevent.
+
+### What MacAlive leaves on your Mac
+
+| | Path | Removed by |
+|---|---|---|
+| sudoers rule | `/etc/sudoers.d/macalive` — 0440 root:wheel, one line, names your username (no app path, so moving the app doesn't affect it) | Settings → Uninstall, or the script |
+| recovery marker | `~/Library/Application Support/MacAlive/override.json` — present only while lid protection is on | a clean quit, or the script |
+| your allowlist | `~/Library/Application Support/MacAlive/agents.json` | the script, with `--purge-config` |
+| kernel flag | `SleepDisabled` — machine-wide, **not a file**, **not** removed by deleting the app; resets on reboot | a clean quit, or the script |
+| login item | `SMAppService` (`com.macalive.app`) — off unless you enabled it | **only** the app itself, or System Settings |
+| the app | `/Applications/MacAlive.app` | you, or the script |
+
+The IOKit assertion needs no cleanup — it lives in the process and dies with it.
+
+### What Settings → Uninstall does *not* do
+
+It removes the sudoers rule **and nothing else**. It does not delete `override.json`, `agents.json`, the login item, or the app bundle. It is a permission revoke, not an uninstaller.
+
+The **login item cannot be removed by any script**, including this one. `SMAppService` state lives in a private macOS database with no supported command-line interface (`sfltool resetbtm` would reset *every* app's login item on the machine). Only MacAlive can unregister itself cleanly — so if you enabled Launch at Login, turn it off **before** you delete the app.
+
+### By hand
+
+1. **System Settings → General → Login Items & Extensions** — turn MacAlive off. Do this first; only the app can unregister cleanly, and deleting it takes that route away.
+2. **Quit MacAlive from its menu bar icon.** That clears the flag and deletes the marker. Do not force-quit.
+3. **Verify the flag is actually clear** — do not skip this, it is the whole hazard:
+   ```bash
+   pmset -g | grep -i SleepDisabled      # want 0, or no such line
+   ```
+   If it still says `1`: `sudo /usr/bin/pmset -a disablesleep 0`
+4. **Only now** remove the rule: `sudo rm /etc/sudoers.d/macalive`
+5. `rm -rf /Applications/MacAlive.app`
+6. `rm -rf ~/Library/Application\ Support/MacAlive` — note this is your `agents.json` too.
+
+If you ever do strip the rule with the flag still set: **reboot**. `SleepDisabled` is kernel state and does not survive a boot. That is the floor this whole design falls back to, not the plan.
 
 ## What it will not do
 
