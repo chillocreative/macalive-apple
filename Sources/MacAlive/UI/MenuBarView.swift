@@ -50,6 +50,12 @@ struct MenuBarView: View {
                     Text(sessionLine(session))
                         .font(.caption)
                         .lineLimit(1)
+                        // Truncate the head, not the tail: a path's leading
+                        // directories are the throwaway part, while the project
+                        // name and the "active N ago" at the end are the whole
+                        // reason the line exists. Tail truncation clipped
+                        // exactly the information the user came for.
+                        .truncationMode(.head)
                 }
             }
 
@@ -83,7 +89,9 @@ struct MenuBarView: View {
     // across locales.
     private static let relativeTimeFormatter: RelativeDateTimeFormatter = {
         let formatter = RelativeDateTimeFormatter()
-        formatter.unitsStyle = .full
+        // .abbreviated ("13 sec. ago"), not .full ("13 seconds ago"): the full
+        // style pushed the line past the menu's width and got clipped.
+        formatter.unitsStyle = .abbreviated
         return formatter
     }()
 }
