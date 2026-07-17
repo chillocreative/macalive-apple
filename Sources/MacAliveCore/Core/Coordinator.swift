@@ -54,6 +54,41 @@ public final class Coordinator: ObservableObject {
     /// resolves) would stack a second dialog on top of the first.
     private var isInstallingSudoers = false
 
+    /// Set for the duration of `SettingsViewModel.uninstall()`'s own
+    /// `installer.remove()` await -- which can sit open for up to a minute
+    /// behind the `osascript` administrator-privileges prompt, with the
+    /// poll loop free to keep running the whole time. Without this,
+    /// `SettingsViewModel.uninstall()`'s own pre-await `canUninstall` check
+    /// (necessarily a snapshot, not something that can be re-verified
+    /// mid-`await`) is a TOCTOU: the user can flip lid-close protection on
+    /// via the menu bar while the prompt is up, a `tick()` lands, `apply()`
+    /// decides `.assertionPlusOverride`, and `enable()` writes the marker
+    /// and sets `disablesleep 1` -- all before the prompt resolves and the
+    /// sudoers rule (the only thing that can ever turn that back off) is
+    /// removed out from under it. That is precisely the stranding this
+    /// whole file exists to prevent, and it is Uninstall itself, not a
+    /// crash, that would have caused it. `apply()` checks this flag right
+    /// before calling `enable()` (see there) so a decision that wants the
+    /// override held is simply not acted on while it's set; `overrideStatus`
+    /// is still read back honestly afterward, so the UI shows the truth
+    /// (override wanted but not actually on) rather than a stale `.on`.
+    private var isUninstalling = false
+
+    /// Marks the start of an in-flight `SettingsViewModel.uninstall()`
+    /// removal -- see `isUninstalling`'s own doc comment. Called by
+    /// `SettingsViewModel.uninstall()` before its `await` begins and
+    /// cleared via `endUninstall()` once that await returns, success or
+    /// failure alike.
+    public func beginUninstall() {
+        isUninstalling = true
+    }
+
+    /// Pairs with `beginUninstall()`. Always called, via `defer`, regardless
+    /// of how `uninstall()`'s privileged call resolved.
+    public func endUninstall() {
+        isUninstalling = false
+    }
+
     /// Sessions whose transcript hasn't been touched within this window are
     /// hidden from the menu. `~/.claude/projects` accumulates every session
     /// ever run, including ones from days ago, so publishing all of them
@@ -111,6 +146,23 @@ public final class Coordinator: ObservableObject {
     /// (it holds `SleepOverride`'s own lock and touches only the filesystem
     /// and, at most, one `pmset` invocation) before `start()`'s body -- and
     /// therefore the poll loop that could call `enable()` -- ever begins.
+    ///
+    /// Load-bearing and easy to miss: `sleepOverride.recoverIfNeeded()` is a
+    /// genuinely *blocking* call on the `@MainActor` -- it bottoms out in
+    /// `LivePMSetRunner.run()`'s `Process.waitUntilExit()`, which can stall
+    /// the main actor (and with it, all of `MacAlive`'s UI) for however long
+    /// `pmset` takes. That hitch is exactly what makes the window between
+    /// "process launched" and "the first `tick()` has run" structurally
+    /// unreachable: nothing else on the main actor -- including a user
+    /// opening Settings and reading `canUninstall` -- can interleave with
+    /// this call, so recovery is always fully resolved (`overrideStatus`
+    /// already set below) before anything downstream can act on stale
+    /// state. A future change that "fixes" this hitch by detaching
+    /// `recoverIfNeeded()` off the main actor (e.g. wrapping it in
+    /// `Task.detached`) would silently reopen that window: `launch()` could
+    /// then return, or `canUninstall` could be read, before recovery has
+    /// actually finished. Don't do that without re-deriving this guarantee
+    /// some other way first.
     public func launch(interval: Duration = .seconds(5)) async {
         sleepOverride.recoverIfNeeded()
         // Read back immediately rather than waiting for the first tick's
@@ -312,7 +364,7 @@ public final class Coordinator: ObservableObject {
             // override left by a failed `recoverIfNeeded()` can still heal
             // itself once the underlying problem (e.g. a missing sudoers
             // rule) is fixed, without requiring a relaunch.
-            if sleepOverride.status != .failed {
+            if sleepOverride.status != .failed && !isUninstalling {
                 _ = await Task.detached(priority: .utility) { sleepOverride.enable() }.value
             }
         } else {

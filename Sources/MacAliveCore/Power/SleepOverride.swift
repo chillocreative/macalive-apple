@@ -273,7 +273,28 @@ public final class SleepOverride: @unchecked Sendable {
             // recoverIfNeeded() runs a redundant (harmless) disable instead
             // of forgetting one was ever needed -- losing this marker here
             // is exactly how a Mac gets stranded.
-            _ = fileSource.removeStateFile()
+            //
+            // A single immediate retry on failure (Finding 6): most real
+            // delete failures here are transient (a momentary I/O hiccup),
+            // and an orphaned marker left behind by one has a real cost --
+            // if the user then legitimately uninstalls (removing the
+            // sudoers rule, with the kernel genuinely already off), a
+            // future launch's recoverIfNeeded() finds the stale marker,
+            // tries its own redundant disable, and now fails for a
+            // different reason (no sudoers rule left to run it with),
+            // reporting a permanent false `.stranded` for a Mac that can
+            // actually sleep fine. This retry narrows that window; it does
+            // not close it outright (a persistently failing delete, e.g. a
+            // read-only filesystem, still leaves the marker behind), and
+            // closing it for real would mean querying the kernel's actual
+            // `disablesleep` bit directly rather than inferring it from
+            // whether a privileged toggle command happened to succeed --
+            // more than this fix is worth. That residual case is a false
+            // alarm, not a false safety claim, so it stays the lower
+            // priority the finding calls it.
+            if !fileSource.removeStateFile() {
+                _ = fileSource.removeStateFile()
+            }
             _status = .off
             return true
         }

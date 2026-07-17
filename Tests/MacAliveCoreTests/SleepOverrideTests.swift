@@ -48,6 +48,7 @@ private final class FakeFileSource: SleepOverrideFileSource, @unchecked Sendable
     private var _exists = false
     private var _writeSucceeds = true
     private var _removeSucceeds = true
+    private var _removeFailuresRemaining = 0
     var exists: Bool {
         get { lock.withLock { _exists } }
         set { lock.withLock { _exists = newValue } }
@@ -59,6 +60,15 @@ private final class FakeFileSource: SleepOverrideFileSource, @unchecked Sendable
     var removeSucceeds: Bool {
         get { lock.withLock { _removeSucceeds } }
         set { lock.withLock { _removeSucceeds = newValue } }
+    }
+    /// The next `N` calls to `removeStateFile()` fail (a transient failure),
+    /// after which it behaves per `removeSucceeds` again -- lets a test
+    /// prove `disable()`'s single retry (Finding 6) actually clears the
+    /// marker once the SECOND attempt succeeds, not just that the first one
+    /// was made.
+    var removeFailuresRemaining: Int {
+        get { lock.withLock { _removeFailuresRemaining } }
+        set { lock.withLock { _removeFailuresRemaining = newValue } }
     }
 
     init(log: EventLog) { self.log = log }
@@ -77,6 +87,10 @@ private final class FakeFileSource: SleepOverrideFileSource, @unchecked Sendable
     func removeStateFile() -> Bool {
         log.record("remove state file")
         return lock.withLock {
+            if _removeFailuresRemaining > 0 {
+                _removeFailuresRemaining -= 1
+                return false
+            }
             guard _removeSucceeds else { return false }
             _exists = false
             return true
@@ -189,6 +203,28 @@ struct SleepOverrideTests {
 
         #expect(!fileSource.exists)
         #expect(override.status == .off)
+    }
+
+    // Finding 6: a transient removeStateFile() failure right after a
+    // successful disable() used to be silently discarded, leaving the
+    // marker orphaned even though the kernel is genuinely off -- a false
+    // alarm waiting to happen for some future launch's recoverIfNeeded(),
+    // especially after the user legitimately uninstalls (removes sudoers)
+    // in between. A single immediate retry narrows that window.
+    @Test("a transient removeStateFile failure during disable() is retried once, so the marker still clears")
+    func disableRetriesATransientRemoveFailureOnce() {
+        let log = EventLog()
+        let (override, _, fileSource) = makeOverride(log: log)
+        #expect(override.enable())
+        fileSource.removeFailuresRemaining = 1
+
+        #expect(override.disable())
+
+        #expect(!fileSource.exists, "the marker must be cleared once the retry succeeds")
+        #expect(override.status == .off)
+        #expect(
+            log.events.filter { $0 == "remove state file" }.count == 2,
+            "the first failed attempt must be retried once")
     }
 
     @Test("the enable command failing leaves the caller able to see it failed, and does not report the override as on")

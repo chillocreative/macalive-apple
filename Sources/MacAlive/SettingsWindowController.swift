@@ -10,6 +10,17 @@ import SwiftUI
 /// is the only call site.
 @MainActor
 final class SettingsWindowController: NSWindowController {
+    /// Set at the end of `init(coordinator:)`, after delegating to
+    /// `NSWindowController`'s own designated `init(window:)` -- see that
+    /// call site for why this can't just be a `let` set beforehand: adding
+    /// a *new* designated initializer here would also require overriding
+    /// `NSWindowController`'s `required init?(coder:)`, which is more
+    /// machinery than this one extra property is worth. `show()` is the
+    /// only thing that reads it, and it is always called well after
+    /// `init(coordinator:)` has returned, so this is never read as `nil` in
+    /// practice.
+    private var viewModel: SettingsViewModel?
+
     convenience init(coordinator: Coordinator) {
         let viewModel = SettingsViewModel(coordinator: coordinator)
         let hosting = NSHostingController(rootView: SettingsView(viewModel: viewModel))
@@ -29,16 +40,31 @@ final class SettingsWindowController: NSWindowController {
         // time -- not "focus the existing one."
         window.isReleasedWhenClosed = false
         self.init(window: window)
+        self.viewModel = viewModel
     }
 
-    /// Brings the window to front and gives it focus. `NSApp.activate` is
-    /// what actually matters here: an `LSUIElement` (accessory) app's
-    /// windows do not reliably become key on their own the way a regular
-    /// app's would -- see this file's own header comment on why this
-    /// project builds its own window rather than trusting a Settings scene
-    /// to handle activation for it. Verified on real hardware, not by
-    /// reasoning about `LSUIElement` activation.
+    /// Brings the window to front and gives it focus, after refreshing the
+    /// two pieces of state Settings has no other way to learn about
+    /// changing behind the app's back: whether the sudoers rule is still on
+    /// disk (Finding 3 -- `rm /etc/sudoers.d/macalive` by hand, or any time
+    /// since the last time this window was shown, would otherwise leave
+    /// `sudoersInstalled` stale indefinitely) and the login-item state
+    /// (Finding 5 -- the user flipping it in System Settings > General >
+    /// Login Items). Both used to be refreshed only via `SettingsView`'s own
+    /// `.onAppear`, which -- because `isReleasedWhenClosed = false` above
+    /// keeps the hosting view alive across a close -- fires once per app
+    /// launch, not once per time this window is reopened. `show()` is the
+    /// call site that actually runs every time, so the refresh belongs
+    /// here instead. `NSApp.activate` is what actually matters for
+    /// activation: an `LSUIElement` (accessory) app's windows do not
+    /// reliably become key on their own the way a regular app's would --
+    /// see this file's own header comment on why this project builds its
+    /// own window rather than trusting a Settings scene to handle
+    /// activation for it. Verified on real hardware, not by reasoning about
+    /// `LSUIElement` activation.
     func show() {
+        viewModel?.refreshSudoersInstalled()
+        viewModel?.refreshLaunchAtLoginState()
         NSApp.activate(ignoringOtherApps: true)
         showWindow(nil)
         window?.makeKeyAndOrderFront(nil)

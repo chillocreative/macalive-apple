@@ -75,9 +75,16 @@ public final class SettingsViewModel: ObservableObject {
         // is a stale-UI bug, the exact class this project has already
         // shipped twice (see this file's header comment) -- forwarding
         // `coordinator`'s own `objectWillChange` here is what closes it. The
-        // safety guard inside `uninstall()` re-checks `canUninstall` fresh
-        // regardless of any of this, so this fix is about correct rendering,
-        // not about safety that was ever actually missing.
+        // safety guard inside `uninstall()` checks `canUninstall` (and
+        // `coordinator.lidProtectionOn`) exactly ONCE, before the `await` on
+        // the removal prompt begins -- it does NOT re-check "fresh"
+        // throughout that await, which can sit open for up to a minute.
+        // That gap is real, not merely theoretical: closing it is what
+        // `Coordinator.isUninstalling` (set for the whole span of
+        // `uninstall()`'s own await) exists for -- see its own doc comment
+        // for the exact scenario. This `objectWillChange` forwarding here is
+        // about correct rendering while that window is open; it is not what
+        // makes the window safe.
         coordinator.objectWillChange
             .sink { [weak self] in self?.objectWillChange.send() }
             .store(in: &cancellables)
@@ -86,6 +93,19 @@ public final class SettingsViewModel: ObservableObject {
     // MARK: - Part B: sudoers install / uninstall
 
     public var sudoersInstalled: Bool { coordinator.sudoersInstalled }
+
+    /// Re-reads whether the sudoers rule is on disk, straight through to
+    /// `Coordinator.refreshSudoersInstalled()`. `sudoersInstalled` above is
+    /// otherwise only ever refreshed at construction and after an
+    /// install/remove flow this same window ran itself -- so a rule removed
+    /// by hand (`rm /etc/sudoers.d/macalive`) outside the app, or a Settings
+    /// window that was already open when that happened, would keep claiming
+    /// the rule is installed indefinitely (Finding 3).
+    /// `SettingsWindowController.show()` calls this every time the window
+    /// is (re)shown, not only the first time it's created.
+    public func refreshSudoersInstalled() {
+        coordinator.refreshSudoersInstalled()
+    }
 
     /// Whether Uninstall may run right now. Only `true` when the override is
     /// confirmed `.off`.
@@ -129,26 +149,50 @@ public final class SettingsViewModel: ObservableObject {
     }
 
     /// Removes the sudoers rule -- refusing outright while `canUninstall` is
-    /// `false` (see that property's doc comment for why). A successful
-    /// removal calls `coordinator.refreshSudoersInstalled()` so `decision`
-    /// stops claiming a permission that no longer exists -- the one thing
-    /// this app exists not to do. The user cancelling the administrator
-    /// prompt is reported as `.cancelled`, not `.failed`: a normal outcome
-    /// that leaves `sudoersInstalled` truthfully unchanged, with nothing
-    /// further nagged about it.
+    /// `false` (see that property's doc comment for why) OR while
+    /// `coordinator.lidProtectionOn` is true. That second check is not
+    /// redundant with `canUninstall`: `lidProtectionOn` can flip true (the
+    /// user toggling it from the menu bar) before `overrideStatus` has
+    /// caught up to reflect it -- `overrideStatus` only updates once a
+    /// `tick()` actually runs `apply()`. Refusing on either is the
+    /// conservative, honest read of "is it safe to take away the only tool
+    /// that can turn this back off," matching the same reasoning
+    /// `canUninstall`'s own doc comment gives for refusing on more than the
+    /// bare minimum.
+    ///
+    /// Passing that guard is still only a snapshot, not a guarantee that
+    /// stays true for the several-second-to-a-minute `await` below (the
+    /// `osascript` administrator-privileges prompt can sit open that long,
+    /// with the poll loop free to run the whole time) -- so this also calls
+    /// `coordinator.beginUninstall()`/`endUninstall()` around that await.
+    /// See `Coordinator.isUninstalling`'s own doc comment for the exact
+    /// stranding scenario that closes.
+    ///
+    /// A successful removal calls `coordinator.refreshSudoersInstalled()` so
+    /// `decision` stops claiming a permission that no longer exists -- the
+    /// one thing this app exists not to do. That refresh happens for EVERY
+    /// outcome, not only `.succeeded`: a `.cancelled` or `.failed` result
+    /// might still coincide with the rule having changed underneath this
+    /// process (e.g. removed by hand around the same time), and there is no
+    /// reason `decision` should ever trust a value this stale when
+    /// re-reading it costs nothing (Finding 3). The user cancelling the
+    /// administrator prompt is reported as `.cancelled`, not `.failed`: a
+    /// normal outcome, not an error to nag about further.
     @discardableResult
     public func uninstall() async -> UninstallOutcome {
-        guard canUninstall else {
+        guard canUninstall, !coordinator.lidProtectionOn else {
             lastUninstallOutcome = .refusedOverrideActive
             return .refusedOverrideActive
         }
+
+        coordinator.beginUninstall()
+        defer { coordinator.endUninstall() }
 
         let installer = sudoersInstaller
         let result = await Task.detached(priority: .userInitiated) { installer.remove() }.value
         let outcome: UninstallOutcome
         switch result {
         case .succeeded:
-            coordinator.refreshSudoersInstalled()
             outcome = .succeeded
         case .cancelled:
             outcome = .cancelled
@@ -158,6 +202,9 @@ public final class SettingsViewModel: ObservableObject {
             // exhaustive against SudoersOperationResult's full case set.
             outcome = .failed
         }
+        // Every outcome, not just .succeeded -- see this method's own doc
+        // comment (Finding 3).
+        coordinator.refreshSudoersInstalled()
         lastUninstallOutcome = outcome
         return outcome
     }
@@ -212,14 +259,48 @@ public final class SettingsViewModel: ObservableObject {
             AgentRule(id: UUID().uuidString, name: "New Rule", command: "", enabled: true))
     }
 
-    /// Removes the row with the given `id`. Exists so a mis-added row (a
-    /// typo, a duplicate) can be undone outright rather than only ever
-    /// disabled and left cluttering the list -- basic list editing, not the
-    /// decoration ("search, drag-reorder, icons, animation") the brief asks
-    /// this window to avoid.
+    /// Removes the row with the given `id` -- but never a built-in one.
+    /// `AgentRulesStore.layer()` has no way to represent "the user asked to
+    /// delete this built-in": a deleted row is simply absent from what
+    /// `saveRules()` writes, which is indistinguishable on disk from "the
+    /// user's file never mentioned this id at all," and `layer()` treats
+    /// both identically by re-adding the built-in from
+    /// `AgentRegistry.builtIn` on the very next `load()`. Silently
+    /// undoing a deletion the user just made and saved is exactly the kind
+    /// of live/persisted disagreement Finding 2(b) is about, so this method
+    /// simply refuses to act on a built-in id (a no-op, mirroring how a
+    /// capability that isn't available is usually just not offered) rather
+    /// than accept an edit it cannot actually make stick. Disabling a
+    /// built-in row's own toggle -- which saves and reloads its `enabled`
+    /// value honestly, unlike a deletion -- is the supported way to
+    /// suppress one; `SettingsView` also hides the Remove button for
+    /// built-in rows so this is not offered in the UI either, not merely
+    /// refused quietly if attempted. A non-built-in (user-added) row has no
+    /// such ambiguity: its absence from the saved file really does mean
+    /// gone, so removal there works exactly as before.
     public func removeRule(id: String) {
+        guard !Self.builtInRuleIDs.contains(id) else { return }
         editableRules.removeAll { $0.id == id }
     }
+
+    /// Whether every rule currently in `editableRules` is disabled --
+    /// Finding 2(a)'s "the user must be able to tell 'I turned everything
+    /// off' apart from 'MacAlive is broken'." Because `removeRule` can no
+    /// longer delete a built-in (see its own doc comment), the only way to
+    /// reach a state where nothing will ever be detected is to disable
+    /// every row -- which, unlike a deletion, saves and reloads honestly
+    /// (every rule's own `enabled: false` round-trips through
+    /// `AgentRulesStore` intact), so this is a real, self-consistent state
+    /// rather than one that would silently disagree with what's on disk.
+    /// `SettingsView` shows this as an explicit warning rather than leaving
+    /// it looking identical to "everything is fine."
+    public var allRulesDisabled: Bool {
+        !editableRules.contains { $0.enabled }
+    }
+
+    /// The ids of `AgentRegistry.builtIn`, used to keep `removeRule` from
+    /// ever deleting one -- see that method's own doc comment.
+    private static let builtInRuleIDs: Set<String> = Set(AgentRegistry.builtIn.map(\.id))
 
     private static func exportedBuiltInRules() -> [AgentRule] {
         // AgentRulesStoreExportTests's own round-trip guarantee is what

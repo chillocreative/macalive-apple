@@ -790,6 +790,63 @@ struct CoordinatorTests {
         #expect(coordinator.overrideStatus != .on)
     }
 
+    // Finding 1 (Task 5 review): SettingsViewModel.uninstall() checks
+    // canUninstall/lidProtectionOn only once, before its `await` on the
+    // removal prompt begins -- a TOCTOU window that can sit open up to a
+    // minute with the poll loop free to run. `isUninstalling` is what closes
+    // it structurally: apply() must not call enable() while it's set, even
+    // if the decision genuinely wants the override held.
+    @Test("apply() does not call enable() while an uninstall is in flight, even though the decision wants the override held")
+    func applyDoesNotEnableWhileUninstalling() async {
+        let scanner = FakeScanner()
+        let pmset = FakeCoordinatorPMSetRunner()
+        let sleepOverride = SleepOverride(pmset: pmset, fileSource: FakeCoordinatorOverrideFileSource())
+        let sudoersInstaller = SudoersInstaller(
+            username: "alice", privileged: FakeCoordinatorSudoersPrivilegedRunner(),
+            fileSource: FakeCoordinatorSudoersFileSource(ruleExists: true))
+        let coordinator = Coordinator(
+            scanner: scanner, assertion: FakeAssertion(),
+            sleepOverride: sleepOverride, sudoersInstaller: sudoersInstaller)
+        scanner.agents = [agent(101)]
+        coordinator.lidProtectionOn = true
+        coordinator.beginUninstall()
+
+        await coordinator.tick()
+
+        #expect(
+            coordinator.decision == .assertionPlusOverride,
+            "the policy still wants the override held")
+        #expect(pmset.calls.isEmpty, "enable() must never run while an uninstall is in flight")
+        #expect(sleepOverride.status == .off)
+        #expect(coordinator.overrideStatus == .off)
+
+        coordinator.endUninstall()
+    }
+
+    @Test("once endUninstall() clears the flag, a subsequent tick() enables the override normally again")
+    func endUninstallLetsEnableResume() async {
+        let scanner = FakeScanner()
+        let pmset = FakeCoordinatorPMSetRunner()
+        let sleepOverride = SleepOverride(pmset: pmset, fileSource: FakeCoordinatorOverrideFileSource())
+        let sudoersInstaller = SudoersInstaller(
+            username: "alice", privileged: FakeCoordinatorSudoersPrivilegedRunner(),
+            fileSource: FakeCoordinatorSudoersFileSource(ruleExists: true))
+        let coordinator = Coordinator(
+            scanner: scanner, assertion: FakeAssertion(),
+            sleepOverride: sleepOverride, sudoersInstaller: sudoersInstaller)
+        scanner.agents = [agent(101)]
+        coordinator.lidProtectionOn = true
+        coordinator.beginUninstall()
+        await coordinator.tick()
+        #expect(sleepOverride.status == .off)
+
+        coordinator.endUninstall()
+        await coordinator.tick()
+
+        #expect(sleepOverride.status == .on)
+        #expect(pmset.calls == [true])
+    }
+
     // MARK: - Part B: launch-time recovery
 
     @Test("launch() recovers a stranded override before the poll loop can start")

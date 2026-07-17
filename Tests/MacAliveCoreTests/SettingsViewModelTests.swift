@@ -1,4 +1,5 @@
 import Combine
+import Dispatch
 import Foundation
 import Testing
 
@@ -39,6 +40,7 @@ private final class FakeSettingsPMSetRunner: PMSetRunning, @unchecked Sendable {
     private let lock = NSLock()
     private var _enableSucceeds = true
     private var _disableSucceeds = true
+    private var _calls: [Bool] = []
     var enableSucceeds: Bool {
         get { lock.withLock { _enableSucceeds } }
         set { lock.withLock { _enableSucceeds = newValue } }
@@ -47,7 +49,14 @@ private final class FakeSettingsPMSetRunner: PMSetRunning, @unchecked Sendable {
         get { lock.withLock { _disableSucceeds } }
         set { lock.withLock { _disableSucceeds = newValue } }
     }
-    func run(enable: Bool) -> Bool { enable ? enableSucceeds : disableSucceeds }
+    /// Every real call this fake received, in order -- lets a test prove
+    /// `enable()` (Finding 1's TOCTOU) never ran at all, not merely that it
+    /// didn't succeed.
+    var calls: [Bool] { lock.withLock { _calls } }
+    func run(enable: Bool) -> Bool {
+        lock.withLock { _calls.append(enable) }
+        return enable ? enableSucceeds : disableSucceeds
+    }
 }
 
 private final class FakeSettingsOverrideFileSource: SleepOverrideFileSource, @unchecked Sendable {
@@ -73,20 +82,32 @@ private final class FakeSettingsOverrideFileSource: SleepOverrideFileSource, @un
 private final class FakeSettingsSudoersFileSource: SudoersFileSource, @unchecked Sendable {
     private let lock = NSLock()
     private var _ruleExists: Bool
+    private var _ruleFileExistsCallCount = 0
     init(ruleExists: Bool) { _ruleExists = ruleExists }
     var ruleExists: Bool {
         get { lock.withLock { _ruleExists } }
         set { lock.withLock { _ruleExists = newValue } }
     }
+    /// How many times `ruleFileExists()` has actually been called -- lets a
+    /// test prove `Coordinator.refreshSudoersInstalled()` genuinely re-read
+    /// this (Finding 3), not merely that the boolean it already held
+    /// happened to still match.
+    var ruleFileExistsCallCount: Int { lock.withLock { _ruleFileExistsCallCount } }
     func writeTemporaryFile(contents: String) -> String? { "/fake/tmp/settings-viewmodel-test" }
     func removeTemporaryFile(atPath path: String) {}
-    func ruleFileExists() -> Bool { ruleExists }
+    func ruleFileExists() -> Bool {
+        lock.withLock { _ruleFileExistsCallCount += 1 }
+        return ruleExists
+    }
 }
 
 private final class FakeSettingsSudoersPrivilegedRunner: SudoersPrivilegedRunning, @unchecked Sendable {
     private let lock = NSLock()
     private var _result: SudoersPrivilegedResult = .succeeded
     private var _commands: [String] = []
+    private var _isGateArmed = false
+    private let gate = DispatchSemaphore(value: 0)
+    private let continuation: AsyncStream<String>.Continuation
     /// Flipped by a `.succeeded` `run()`, standing in for what a real
     /// `install()`/`remove()` actually writing/removing
     /// `/etc/sudoers.d/macalive` would have done.
@@ -96,9 +117,40 @@ private final class FakeSettingsSudoersPrivilegedRunner: SudoersPrivilegedRunnin
         set { lock.withLock { _result = newValue } }
     }
     var commands: [String] { lock.withLock { _commands } }
+    /// Yields each command as `run()` records it -- lets a test await "the
+    /// removal prompt has genuinely been reached" instead of polling
+    /// `commands`, mirroring `FakeCoordinatorSudoersPrivilegedRunner` in
+    /// CoordinatorTests.swift.
+    let commandEvents: AsyncStream<String>
+
+    init() {
+        var continuation: AsyncStream<String>.Continuation!
+        commandEvents = AsyncStream { continuation = $0 }
+        self.continuation = continuation
+    }
+
+    /// Arms a one-shot gate: the *next* `run()` call still records itself
+    /// and yields to `commandEvents`, but then blocks until `openGate()` is
+    /// called before returning -- lets a test hold an `uninstall()` call
+    /// genuinely in flight (mirroring the real `osascript` admin prompt
+    /// sitting open), which is exactly the window Finding 1's TOCTOU test
+    /// needs to drive a `tick()` through.
+    func armGate() {
+        lock.withLock { _isGateArmed = true }
+    }
+    func openGate() {
+        gate.signal()
+    }
 
     func run(command: String) -> SudoersPrivilegedResult {
-        lock.withLock { _commands.append(command) }
+        let shouldWait = lock.withLock { () -> Bool in
+            _commands.append(command)
+            guard _isGateArmed else { return false }
+            _isGateArmed = false
+            return true
+        }
+        continuation.yield(command)
+        if shouldWait { gate.wait() }
         if result == .succeeded {
             // A command starting with "/bin/rm" is remove(); anything else
             // (the visudo-gated install command) is install().
@@ -364,6 +416,118 @@ struct SettingsViewModelUninstallSafetyTests {
         #expect(coordinator.sudoersInstalled, "a failed removal must not claim the rule is gone")
     }
 
+    @Test("every uninstall outcome refreshes Coordinator.sudoersInstalled, not only .succeeded (Finding 3)")
+    func everyUninstallOutcomeRefreshesSudoersInstalled() async {
+        for result: SudoersPrivilegedResult in [.succeeded, .cancelled, .failed] {
+            let sudoersFileSource = FakeSettingsSudoersFileSource(ruleExists: true)
+            let coordinator = makeCoordinator(sudoersFileSource: sudoersFileSource)
+            let countBeforeUninstall = sudoersFileSource.ruleFileExistsCallCount
+            let privileged = FakeSettingsSudoersPrivilegedRunner()
+            privileged.result = result
+            privileged.installsInto = sudoersFileSource
+            let viewModel = SettingsViewModel(
+                coordinator: coordinator,
+                sudoersInstaller: SudoersInstaller(
+                    username: "alice", privileged: privileged, fileSource: sudoersFileSource),
+                rulesStore: AgentRulesStore(source: FakeSettingsAgentRulesFileSource()),
+                launchAtLoginManager: FakeSettingsLaunchAtLoginManager(state: .disabled))
+
+            _ = await viewModel.uninstall()
+
+            #expect(
+                sudoersFileSource.ruleFileExistsCallCount > countBeforeUninstall,
+                "isInstalled() must be re-read after every outcome, including \(result)")
+        }
+    }
+
+    @Test("refreshSudoersInstalled() re-reads the Coordinator's sudoersInstalled -- what SettingsWindowController.show() must call on every reopen (Finding 3)")
+    func refreshSudoersInstalledReReadsCoordinator() {
+        let sudoersFileSource = FakeSettingsSudoersFileSource(ruleExists: true)
+        let coordinator = makeCoordinator(sudoersFileSource: sudoersFileSource)
+        let viewModel = SettingsViewModel(
+            coordinator: coordinator,
+            rulesStore: AgentRulesStore(source: FakeSettingsAgentRulesFileSource()),
+            launchAtLoginManager: FakeSettingsLaunchAtLoginManager(state: .disabled))
+        #expect(viewModel.sudoersInstalled)
+
+        // Simulate the rule being removed by hand, behind the app's back --
+        // or by another process entirely -- while Settings sat open.
+        sudoersFileSource.ruleExists = false
+
+        viewModel.refreshSudoersInstalled()
+
+        #expect(!viewModel.sudoersInstalled, "must re-read reality, not stay stale")
+    }
+
+    @Test("uninstall refuses while coordinator.lidProtectionOn is true, even though overrideStatus hasn't caught up to .on yet (Finding 1)")
+    func refusesWhileLidProtectionOnEvenIfOverrideStatusStillOff() async {
+        let sudoersFileSource = FakeSettingsSudoersFileSource(ruleExists: true)
+        let coordinator = makeCoordinator(sudoersFileSource: sudoersFileSource)
+        #expect(coordinator.overrideStatus == .off, "no tick has run yet, so overrideStatus hasn't caught up")
+        // The user just flipped the menu-bar toggle; overrideStatus only
+        // updates once a tick() actually runs apply().
+        coordinator.lidProtectionOn = true
+        let privileged = FakeSettingsSudoersPrivilegedRunner()
+        privileged.installsInto = sudoersFileSource
+        let viewModel = SettingsViewModel(
+            coordinator: coordinator,
+            sudoersInstaller: SudoersInstaller(
+                username: "alice", privileged: privileged, fileSource: sudoersFileSource),
+            rulesStore: AgentRulesStore(source: FakeSettingsAgentRulesFileSource()),
+            launchAtLoginManager: FakeSettingsLaunchAtLoginManager(state: .disabled))
+
+        let outcome = await viewModel.uninstall()
+
+        #expect(outcome == .refusedOverrideActive)
+        #expect(
+            privileged.commands.isEmpty,
+            "must never reach the privileged runner while lid protection is on")
+        #expect(sudoersFileSource.ruleExists)
+    }
+
+    @Test("an enable() attempted during an in-flight uninstall does not take, even though the outer guard passed before lid protection was toggled on (Finding 1: the TOCTOU)")
+    func enableDuringInFlightUninstallDoesNotTake() async {
+        let scanner = FakeSettingsScanner()
+        scanner.agents = [agent(101)]
+        let pmset = FakeSettingsPMSetRunner()
+        let sudoersFileSource = FakeSettingsSudoersFileSource(ruleExists: true)
+        let coordinator = makeCoordinator(
+            scanner: scanner, pmset: pmset, sudoersFileSource: sudoersFileSource)
+        #expect(coordinator.overrideStatus == .off)
+
+        let privileged = FakeSettingsSudoersPrivilegedRunner()
+        privileged.installsInto = sudoersFileSource
+        // Blocks remove() mid-flight, mirroring the real osascript
+        // administrator-privileges prompt sitting open for up to a minute.
+        privileged.armGate()
+        let viewModel = SettingsViewModel(
+            coordinator: coordinator,
+            sudoersInstaller: SudoersInstaller(
+                username: "alice", privileged: privileged, fileSource: sudoersFileSource),
+            rulesStore: AgentRulesStore(source: FakeSettingsAgentRulesFileSource()),
+            launchAtLoginManager: FakeSettingsLaunchAtLoginManager(state: .disabled))
+        #expect(viewModel.canUninstall)
+
+        var commands = privileged.commandEvents.makeAsyncIterator()
+        async let uninstalling: SettingsViewModel.UninstallOutcome = viewModel.uninstall()
+        _ = await commands.next()  // the removal prompt has genuinely been reached and is now blocked
+
+        // The user clicks the menu bar and toggles lid-close protection on
+        // while the prompt is still up, and a poll tick lands -- exactly
+        // the sequence in the finding.
+        coordinator.lidProtectionOn = true
+        await coordinator.tick()
+
+        #expect(
+            pmset.calls.isEmpty,
+            "enable() must never run while the uninstall prompt is still open -- this is the exact TOCTOU stranding scenario")
+        #expect(coordinator.overrideStatus != .on)
+
+        privileged.openGate()
+        let outcome = await uninstalling
+        #expect(outcome == .succeeded)
+    }
+
     // A SettingsView observes ONLY `viewModel`, never `coordinator` directly
     // -- there's no reason it should have to. `canUninstall`/`sudoersInstalled`
     // read straight through to `coordinator`'s own state rather than a
@@ -594,6 +758,85 @@ struct SettingsViewModelAllowlistTests {
         viewModel.removeRule(id: addedID)
 
         #expect(!viewModel.editableRules.contains { $0.id == addedID })
+    }
+
+    @Test("removeRule cannot delete a built-in rule -- disabling is the only supported way to suppress one (Finding 2b)")
+    func removeRuleCannotDeleteABuiltIn() {
+        let coordinator = makeCoordinator()
+        let viewModel = SettingsViewModel(
+            coordinator: coordinator,
+            rulesStore: AgentRulesStore(source: FakeSettingsAgentRulesFileSource()),
+            launchAtLoginManager: FakeSettingsLaunchAtLoginManager(state: .disabled))
+        let builtInID = AgentRegistry.builtIn.first!.id
+        let countBefore = viewModel.editableRules.count
+
+        viewModel.removeRule(id: builtInID)
+
+        #expect(viewModel.editableRules.count == countBefore, "a built-in row must survive removeRule")
+        #expect(viewModel.editableRules.contains { $0.id == builtInID })
+    }
+
+    @Test("removing a custom rule still round-trips through save then load -- it does not come back (Finding 2b)")
+    func removingACustomRuleRoundTripsThroughSaveAndLoad() {
+        let source = FakeSettingsAgentRulesFileSource()
+        let store = AgentRulesStore(source: source)
+        let coordinator = makeCoordinator()
+        let viewModel = SettingsViewModel(
+            coordinator: coordinator, rulesStore: store,
+            launchAtLoginManager: FakeSettingsLaunchAtLoginManager(state: .disabled))
+        viewModel.addRule()
+        let addedID = viewModel.editableRules.last!.id
+        #expect(viewModel.saveRules())
+        #expect(store.load().rules.contains { $0.id == addedID })
+
+        viewModel.removeRule(id: addedID)
+        #expect(viewModel.saveRules())
+
+        let reloaded = store.load()
+        #expect(
+            !reloaded.rules.contains { $0.id == addedID },
+            "a removed custom rule must not reappear after save -> load")
+    }
+
+    @Test("allRulesDisabled is false while the built-ins are freshly loaded")
+    func allRulesDisabledIsFalseInitially() {
+        let coordinator = makeCoordinator()
+        let viewModel = SettingsViewModel(
+            coordinator: coordinator,
+            rulesStore: AgentRulesStore(source: FakeSettingsAgentRulesFileSource()),
+            launchAtLoginManager: FakeSettingsLaunchAtLoginManager(state: .disabled))
+
+        #expect(!viewModel.allRulesDisabled)
+    }
+
+    @Test("disabling every rule produces a visible allRulesDisabled state, reaches the live scanner honestly, and round-trips through save then load (Finding 2a)")
+    func disablingEveryRuleIsVisibleAndRoundTrips() {
+        let scanner = FakeSettingsScanner()
+        let source = FakeSettingsAgentRulesFileSource()
+        let store = AgentRulesStore(source: source)
+        let coordinator = makeCoordinator(scanner: scanner)
+        let viewModel = SettingsViewModel(
+            coordinator: coordinator, rulesStore: store,
+            launchAtLoginManager: FakeSettingsLaunchAtLoginManager(state: .disabled))
+        #expect(!viewModel.allRulesDisabled, "built-ins start enabled")
+
+        for index in viewModel.editableRules.indices {
+            viewModel.editableRules[index].enabled = false
+        }
+        #expect(viewModel.allRulesDisabled)
+
+        #expect(viewModel.saveRules())
+        #expect(
+            scanner.lastUpdatedRules?.allSatisfy { !$0.enabled } == true,
+            "the live scanner must actually receive the all-disabled set")
+
+        // Reopen: a fresh load must agree everything is still disabled --
+        // not silently resurrect the built-ins as enabled, the way deleting
+        // every row used to (Finding 2a).
+        let reloaded = store.load()
+        #expect(
+            reloaded.rules.allSatisfy { !$0.enabled },
+            "a fresh load must agree everything is still disabled")
     }
 }
 

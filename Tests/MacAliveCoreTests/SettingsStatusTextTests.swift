@@ -40,6 +40,31 @@ struct AgentRulesLoadOutcomeDisplayTextTests {
     }
 }
 
+@Suite("LaunchAtLoginState caption")
+struct LaunchAtLoginStateCaptionTests {
+    @Test("enabled and disabled render honestly on their own and need no caption")
+    func noCaptionNeeded() {
+        #expect(LaunchAtLoginState.enabled.loginItemCaption == nil)
+        #expect(LaunchAtLoginState.disabled.loginItemCaption == nil)
+    }
+
+    @Test("requiresApproval explains why the toggle reads on but isn't yet actually running")
+    func requiresApprovalExplains() {
+        #expect(LaunchAtLoginState.requiresApproval.loginItemCaption?.isEmpty == false)
+    }
+
+    // Finding 4: `.unavailable` used to render as a plain off toggle with no
+    // caption at all -- indistinguishable from the user having simply
+    // chosen off, even though `LaunchAtLoginState`'s own doc comment says
+    // the two are deliberately different values.
+    @Test(".unavailable gets its own caption, not a silent plain-off toggle")
+    func unavailableExplains() {
+        let caption = LaunchAtLoginState.unavailable.loginItemCaption
+        #expect(caption?.isEmpty == false)
+        #expect(caption != LaunchAtLoginState.requiresApproval.loginItemCaption)
+    }
+}
+
 @Suite("SleepOverrideStatus uninstall refusal text")
 struct SleepOverrideStatusUninstallRefusalTextTests {
     @Test("off has no refusal reason -- uninstall is safe")

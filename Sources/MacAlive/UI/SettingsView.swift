@@ -24,12 +24,17 @@ struct SettingsView: View {
         }
         .padding()
         .frame(width: 480, height: 580)
-        .onAppear {
-            // There is no push notification for a user flipping the login
-            // item in System Settings behind the app's back -- re-read every
-            // time this window becomes visible, not only at construction.
-            viewModel.refreshLaunchAtLoginState()
-        }
+        // Deliberately no `.onAppear` refresh here (Finding 5):
+        // `SettingsWindowController` sets `isReleasedWhenClosed = false`, so
+        // closing this window (the red traffic-light button) leaves this
+        // hosting view in the view hierarchy rather than tearing it down --
+        // `.onAppear` then fires once per app launch, not once per time the
+        // window is (re)shown, silently defeating the "re-read every time
+        // this window becomes visible" doc comment on
+        // `refreshLaunchAtLoginState()`/`refreshSudoersInstalled()`.
+        // `SettingsWindowController.show()` -- the one call site that
+        // actually runs every time this window is (re)opened -- is what
+        // calls both instead.
     }
 
     // MARK: - Part B: sudoers install / uninstall
@@ -112,12 +117,16 @@ struct SettingsView: View {
                     set: { viewModel.setLaunchAtLogin($0) }
                 ))
 
-            // `.requiresApproval` renders the toggle as ON (see
-            // `launchAtLoginIsOn`'s own doc comment on why) -- this line is
-            // what tells the user WHY it's on but not yet actually running,
-            // rather than leaving that fact invisible.
-            if viewModel.launchAtLoginState == .requiresApproval {
-                Text("Needs approval in System Settings > General > Login Items.")
+            // Finding 4: `.unavailable` used to render as a plain OFF
+            // toggle with no explanation at all, indistinguishable from the
+            // user having simply chosen off -- see
+            // `LaunchAtLoginState.loginItemCaption`'s own doc comment for
+            // why that's a lie. Reading the caption through that single
+            // pure function (rather than special-casing `.requiresApproval`
+            // here directly, as this used to) is what makes `.unavailable`
+            // get the same treatment for free.
+            if let caption = viewModel.launchAtLoginState.loginItemCaption {
+                Text(caption)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -140,6 +149,17 @@ struct SettingsView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
+            // Finding 2(a): "everything off" must not look identical to
+            // "MacAlive is broken" -- this is the only place a user would
+            // otherwise ever find out no agent will be detected at all.
+            if viewModel.allRulesDisabled {
+                Text(
+                    "No agents are enabled. MacAlive will not detect any agent running, and your Mac may sleep during a run."
+                )
+                .font(.caption)
+                .foregroundStyle(.red)
+            }
+
             List {
                 ForEach($viewModel.editableRules) { $rule in
                     HStack {
@@ -150,12 +170,20 @@ struct SettingsView: View {
                         Text(Self.builtInRuleIDs.contains(rule.id) ? "built-in" : "custom")
                             .font(.caption2)
                             .foregroundStyle(.tertiary)
-                        Button(role: .destructive) {
-                            viewModel.removeRule(id: rule.id)
-                        } label: {
-                            Text("Remove")
+                        // Finding 2(b): a built-in can never actually be
+                        // deleted (see `SettingsViewModel.removeRule`'s own
+                        // doc comment) -- disabling its toggle above is the
+                        // supported way to suppress one, so Remove is not
+                        // even offered for a built-in row rather than
+                        // silently refusing a tap.
+                        if !Self.builtInRuleIDs.contains(rule.id) {
+                            Button(role: .destructive) {
+                                viewModel.removeRule(id: rule.id)
+                            } label: {
+                                Text("Remove")
+                            }
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
                     }
                 }
             }

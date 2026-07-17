@@ -26,6 +26,39 @@ extension AgentRulesLoadOutcome {
     }
 }
 
+extension LaunchAtLoginState {
+    /// The explanatory caption Settings shows under the "Launch at Login"
+    /// toggle, or `nil` when the toggle needs no further explanation.
+    /// `.enabled`/`.disabled` render the toggle plainly and honestly on
+    /// their own -- on for on, off for off -- so neither needs one.
+    ///
+    /// `.requiresApproval` renders the toggle as ON (`launchAtLoginIsOn`'s
+    /// own doc comment explains why) with nothing else on screen saying WHY
+    /// it isn't actually running yet; this caption is that explanation.
+    ///
+    /// `.unavailable` (Finding 4) used to render as a plain OFF toggle with
+    /// no caption at all -- visually identical to the user having simply
+    /// chosen off, even though `LaunchAtLoginState`'s own doc comment says
+    /// the two are deliberately different values: `.disabled` means "the
+    /// user chose off," `.unavailable` means "something is wrong" (or, per
+    /// that same doc comment, that this is a dev build launched from
+    /// `.build/...` rather than an installed `/Applications` bundle). A
+    /// plain off toggle there silently misreports a real problem -- or an
+    /// expected dev-build limitation -- as the user's own unremarkable
+    /// choice.
+    public var loginItemCaption: String? {
+        switch self {
+        case .enabled, .disabled:
+            return nil
+        case .requiresApproval:
+            return "Needs approval in System Settings > General > Login Items."
+        case .unavailable:
+            return
+                "MacAlive could not register as a login item. This is expected when running from a dev build (swift run/swift test) rather than an installed app in /Applications; if you're seeing this from an installed build, something is wrong."
+        }
+    }
+}
+
 extension SleepOverrideStatus {
     /// Why Task 5c's Uninstall button is disabled while this is the
     /// override's current status, or `nil` when uninstalling is safe. See
