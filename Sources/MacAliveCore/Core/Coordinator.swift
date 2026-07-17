@@ -45,6 +45,14 @@ public final class Coordinator: ObservableObject {
     private let sleepOverride: SleepOverride
     private let sudoersInstaller: SudoersInstaller
     private var pollTask: Task<Void, Never>?
+    /// Guards against a second `setLidProtectionOn(true)` call spawning a
+    /// second `SudoersInstaller.install()` -- and therefore a second
+    /// administrator-privileges dialog -- while one is already in flight.
+    /// Without this, a user re-tapping the toggle while the first `osascript`
+    /// prompt is still up (it visually reads as "off" the whole time the
+    /// install is pending, since `lidProtectionOn` isn't set until it
+    /// resolves) would stack a second dialog on top of the first.
+    private var isInstallingSudoers = false
 
     /// Sessions whose transcript hasn't been touched within this window are
     /// hidden from the menu. `~/.claude/projects` accumulates every session
@@ -177,6 +185,14 @@ public final class Coordinator: ObservableObject {
             return
         }
         if !sudoersInstalled {
+            // Refuse to stack a second install prompt on top of one
+            // already in flight -- see `isInstallingSudoers`'s own doc
+            // comment. The in-flight call is the one that will eventually
+            // set `lidProtectionOn` once it resolves; this one has nothing
+            // useful left to do.
+            guard !isInstallingSudoers else { return }
+            isInstallingSudoers = true
+            defer { isInstallingSudoers = false }
             // `install()` shells out to `osascript` and blocks on the auth
             // prompt -- run it off the main actor so the menu stays
             // responsive while it's up, same as scanning does in `tick()`.
@@ -227,9 +243,14 @@ public final class Coordinator: ObservableObject {
         // Mirrors the assertion handling immediately above: only
         // `.assertionPlusOverride` holds the override; every other decision
         // -- including `.needsSudoers`, which still holds the assertion --
-        // releases it. `.needsSudoers` must never reach `enable()`: sudoers
-        // isn't installed, so the privileged command would just fail, and
-        // more importantly this is the one branch that must never even try.
+        // takes the `disable()` branch below instead. `.needsSudoers` must
+        // never reach `enable()`: sudoers isn't installed, so the
+        // privileged command would just fail. `disable()` is still called
+        // in that branch (matching `assertion.release()` above), but it is
+        // a safe no-op whenever the override is already `.off`, and only
+        // actually invokes `pmset` if this instance still believes it's on
+        // from an earlier tick -- e.g. the rule was removed out from under
+        // an already-enabled override.
         if decision.holdsOverride {
             _ = sleepOverride.enable()
         } else {
